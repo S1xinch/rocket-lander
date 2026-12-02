@@ -779,7 +779,7 @@ class App:
                 self.text(val, (WIN_W - 16, yy), anchor="topright")
                 yy += 22
             yy += 12
-            self.text("Recent landing rate per level (needs 70%)", (x0, yy), color=MUTED)
+            self.text("Landing rate per level (red line = unlock)", (x0, yy), color=MUTED)
             yy += 24
             rates = m.get("rates", {})
             bar_w = PANEL_W - 32 - 150
@@ -790,9 +790,11 @@ class App:
                 bx = x0 + 140
                 pygame.draw.rect(scr, (230, 233, 238), (bx, yy + 4, bar_w, 10))
                 if r is not None:
-                    pygame.draw.rect(scr, GREEN if r >= 0.7 else YELLOW, (bx, yy + 4, int(bar_w * r), 10))
+                    need = trainer.PASS_RATE[n]
+                    pygame.draw.rect(scr, GREEN if r >= need else YELLOW, (bx, yy + 4, int(bar_w * r), 10))
                     self.text(f"{r * 100:.0f}%", (WIN_W - 16, yy), anchor="topright")
-                pygame.draw.line(scr, RED, (bx + int(bar_w * 0.7), yy + 2), (bx + int(bar_w * 0.7), yy + 16))
+                mark = bx + int(bar_w * trainer.PASS_RATE[n])
+                pygame.draw.line(scr, RED, (mark, yy + 2), (mark, yy + 16))
                 yy += 22
             yy += 10
             for line in self.train_log[-4:]:

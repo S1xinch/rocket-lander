@@ -16,7 +16,7 @@ MAX_THRUST = 18.0          # m/s^2 at full throttle
 MAX_GIMBAL = 0.15          # radians
 DT = 1.0 / 30.0
 SUBSTEPS = 2
-MAX_STEPS = 600
+MAX_STEPS = 500
 ANG_DAMP = 0.6
 MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
 
@@ -228,7 +228,7 @@ class Rocket:
             self.all_rects[-1] = self.pad[0]
             self.route.build(lv, self.solids)
         self.steps += 1
-        reward = -0.02 * thr - 0.01
+        reward = -0.05 * thr - 0.03
         self._check_contacts()
         if self.done:
             if self.result == "landed":
@@ -238,7 +238,7 @@ class Rocket:
             return reward
         if self.steps >= MAX_STEPS:
             self.done, self.result = True, "timeout"
-            return reward - 30.0
+            return reward - 80.0
         phi = self.potential()
         reward += phi - self.phi
         self.phi = phi

@@ -19,7 +19,7 @@ from .ppo import Agent, gae
 from .sim import OBS_DIM, Rocket
 
 TOP_LEVEL = max(LEVEL_NAMES)
-PASS_RATE = 0.7
+PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6}
 PASS_WINDOW = 150
 BATCH = 8192
 CKPT_EVERY = 100_000
@@ -201,7 +201,7 @@ class Trainer:
         self.sps = n / max(time.time() - t0, 1e-6)
         h = self.hist[p["level"]]
         leveled = False
-        if p["level"] < TOP_LEVEL and len(h) >= PASS_WINDOW and np.mean(h) >= PASS_RATE:
+        if p["level"] < TOP_LEVEL and len(h) >= PASS_WINDOW and np.mean(h) >= PASS_RATE[p["level"]]:
             p["level"] += 1
             leveled = True
             self.log(f"Level up: {p['level']} {LEVEL_NAMES[p['level']]} at {p['timesteps']:,} steps")

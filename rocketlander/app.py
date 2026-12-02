@@ -1,0 +1,976 @@
+"""Rocket Lander desktop app (pygame).
+
+Screens:
+  Watch            the trained AI flying random levels, many rockets at once
+  Training Replay  the AI's saved checkpoints from bad to good, like the video
+  Sandbox          drag the pad, draw obstacles, change wind, watch the AI adapt
+  Settings         update checks, number of rockets, speed, display options
+"""
+from __future__ import annotations
+
+import glob
+import math
+import multiprocessing as mp
+import os
+import queue
+import sys
+import threading
+
+import numpy as np
+import pygame
+
+from . import __version__, settings, trainer, updater
+from .levels import LEVEL_NAMES, make_level
+from .policy import NumpyPolicy
+from .sim import (BODY_PTS, H, LEG_TIPS, N_RAYS, W, Level, Rocket, RouteMap,
+                  ray_distances)
+
+WIN_W, WIN_H = 1000, 820
+PANEL_W = 330
+TOP_H = 46
+
+BG = (238, 241, 246)
+GRID_C = (222, 226, 233)
+GRID_DARK = (229, 233, 240)
+INK = (33, 37, 45)
+MUTED = (110, 116, 128)
+YELLOW = (250, 190, 30)
+BLACK = (28, 28, 30)
+GREEN = (30, 160, 90)
+RED = (210, 60, 50)
+PANEL = (250, 251, 253)
+LINE = (210, 214, 222)
+ACCENT = (30, 90, 200)
+
+
+# ---------------------------------------------------------------- helpers
+class Button:
+    def __init__(self, rect, label, action, toggle=None):
+        self.rect = pygame.Rect(rect)
+        self.label = label
+        self.action = action
+        self.toggle = toggle          # callable returning bool for on/off look
+
+    def draw(self, surf, font, mouse):
+        on = self.toggle() if self.toggle else False
+        hover = self.rect.collidepoint(mouse)
+        fill = INK if on else ((228, 232, 240) if hover else (255, 255, 255))
+        pygame.draw.rect(surf, fill, self.rect, border_radius=4)
+        pygame.draw.rect(surf, INK if on else LINE, self.rect, 1, border_radius=4)
+        label = self.label() if callable(self.label) else self.label
+        t = font.render(label, True, (255, 255, 255) if on else INK)
+        surf.blit(t, t.get_rect(center=self.rect.center))
+
+    def click(self, pos):
+        if self.rect.collidepoint(pos):
+            self.action()
+            return True
+        return False
+
+
+class Flyer:
+    """A rocket plus its policy and the things we draw for it."""
+
+    def __init__(self, level, policy, route=None):
+        self.rocket = Rocket(level, route)
+        self.policy = policy
+        self.trail = []
+        self.fade = 1.0
+
+    def step(self):
+        r = self.rocket
+        if r.done:
+            self.fade = max(0.0, self.fade - 0.02)
+            return
+        r.step(self.policy.act(r.observe()))
+        self.trail.append((r.x, r.y))
+        if len(self.trail) > 400:
+            self.trail.pop(0)
+
+
+# ---------------------------------------------------------------- app
+class App:
+    def __init__(self, selftest=False):
+        pygame.init()
+        pygame.display.set_caption(f"Rocket Lander {__version__}")
+        try:
+            pygame.display.set_icon(pygame.image.load(settings.resource("assets", "icon.png")))
+        except (pygame.error, FileNotFoundError):
+            pass
+        self.screen = pygame.display.set_mode((WIN_W, WIN_H))
+        self.clock = pygame.time.Clock()
+        self.f_small = pygame.font.SysFont("segoeui,arial,helvetica", 15)
+        self.f_med = pygame.font.SysFont("segoeui,arial,helvetica", 18, bold=True)
+        self.f_big = pygame.font.SysFont("segoeui,arial,helvetica", 34, bold=True)
+        self.f_huge = pygame.font.SysFont("segoeui,arial,helvetica", 44, bold=True)
+        self.cfg = settings.load()
+        self.rng = np.random.default_rng()
+        self.selftest = selftest
+
+        self.brain = settings.brain_dir()
+        self.policy = None
+        self.reload_brain()
+        self.train_proc = None
+        self.train_cmd = None
+        self.train_out = None
+        self.train_status = "Not training"
+        self.train_sps = 0.0
+        self.train_workers = 0
+        self.train_log = []
+        self.confirm_reset = False
+
+        # world view placement
+        avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
+        self.scale = min(avail_w / W, avail_h / H)
+        self.ox = 15 + (avail_w - W * self.scale) / 2
+        self.oy = TOP_H + 15 + (avail_h - H * self.scale) / 2
+        self.stripes = self._make_stripes()
+
+        self.screen_name = "train"
+        self.update_info = None
+        self.update_status = ""
+        self.update_dismissed = False
+        self.update_progress = None
+
+        self.watch_level_n = 6
+        self.replay_level_n = 6
+        self.edit = None
+        self.drag = None
+        self._build_tabs()
+        self.watch_attempts = self.watch_landed = 0
+        self.start_train_view()
+        updater.cleanup_old()
+        if self.cfg["check_updates_on_start"] and not selftest:
+            self.check_updates()
+
+    # ------------------------------------------------------------ coords
+    def w2s(self, x, y):
+        return (self.ox + x * self.scale, self.oy + (H - y) * self.scale)
+
+    def s2w(self, px, py):
+        return ((px - self.ox) / self.scale, H - (py - self.oy) / self.scale)
+
+    def world_rect(self, r):
+        x0, y0 = self.w2s(r[0], r[3])
+        x1, y1 = self.w2s(r[2], r[1])
+        return pygame.Rect(round(x0), round(y0), max(1, round(x1 - x0)), max(1, round(y1 - y0)))
+
+    # ------------------------------------------------------------ tabs
+    def _build_tabs(self):
+        names = [("train", "Train"), ("watch", "Watch"), ("replay", "Training Replay"),
+                 ("sandbox", "Sandbox"), ("settings", "Settings")]
+        x = 12
+        self.tabs = []
+        for key, label in names:
+            w = self.f_med.size(label)[0] + 28
+            self.tabs.append(Button((x, 8, w, 30), label, lambda k=key: self.goto(k),
+                                    toggle=lambda k=key: self.screen_name == k))
+            x += w + 8
+
+    def goto(self, key):
+        if self.screen_name == "train" and key != "train":
+            self.reload_brain()
+        self.screen_name = key
+        self.drag = None
+        {"train": self.start_train_view, "watch": self.start_watch, "replay": self.start_replay,
+         "sandbox": self.start_sandbox, "settings": self.start_train_view}[key]()
+
+    # ------------------------------------------------------------ brain + training
+    def reload_brain(self):
+        path = os.path.join(self.brain, "policy.npz")
+        try:
+            pol = NumpyPolicy(path) if os.path.exists(path) else NumpyPolicy.untrained()
+        except Exception:
+            pol = NumpyPolicy.untrained()
+        if self.policy is None:
+            self.policy = pol
+        else:                       # update in place so rockets already flying switch brains too
+            self.policy.weights, self.policy.meta = pol.weights, pol.meta
+        self.ckpts = sorted(glob.glob(os.path.join(self.brain, "checkpoints", "*.npz")))
+
+    def brain_meta(self):
+        return self.policy.meta if self.policy and not self.policy.meta.get("untrained") else {}
+
+    def training(self):
+        return self.train_proc is not None and self.train_proc.is_alive()
+
+    def start_training(self):
+        if self.training():
+            return
+        ctx = mp.get_context("spawn")
+        self.train_cmd, self.train_out = ctx.Queue(), ctx.Queue()
+        workers = self.cfg.get("train_workers", 0) or None
+        self.train_proc = ctx.Process(target=trainer.background,
+                                      args=(self.brain, self.train_cmd, self.train_out, workers))
+        self.train_proc.start()
+        self.train_status = "Starting..."
+
+    def stop_training(self, wait=False):
+        if not self.training():
+            return
+        self.train_cmd.put("stop")
+        self.train_status = "Stopping (saving progress)..."
+        if wait:
+            self.train_proc.join(timeout=8)
+            if self.train_proc.is_alive():
+                self.train_proc.terminate()
+
+    def poll_training(self):
+        if self.train_out is None:
+            return
+        latest = None
+        try:
+            while True:
+                msg = self.train_out.get_nowait()
+                if msg["type"] == "update":
+                    latest = msg
+                    self.train_log = (self.train_log + msg["log"])[-6:]
+                elif msg["type"] == "started":
+                    self.train_workers = msg["workers"]
+                    self.train_status = f"Training on {msg['workers']} CPU processes"
+                    self.policy.meta = msg["meta"]
+                elif msg["type"] == "stopped":
+                    self.train_status = "Stopped. Progress saved."
+                    self.reload_brain()
+        except queue.Empty:
+            pass
+        except (EOFError, OSError):
+            self.train_out = None
+        if latest:
+            w = latest["weights"]
+            self.policy.weights = [(w[2 * i], w[2 * i + 1]) for i in range(len(w) // 2)]
+            self.policy.meta = latest["meta"]
+            self.train_sps = latest["sps"]
+        if self.train_proc is not None and not self.train_proc.is_alive() and self.train_status.startswith(("Training", "Starting")):
+            self.train_status = "Training stopped unexpectedly."
+
+    def reset_brain(self):
+        if not self.confirm_reset:
+            self.confirm_reset = True
+            return
+        self.confirm_reset = False
+        self.stop_training(wait=True)
+        trainer.reset_brain(self.brain)
+        self.reload_brain()
+        self.train_log = []
+        self.train_status = "Brain reset. The rocket knows nothing again."
+        self.start_train_view()
+
+    def train_level(self):
+        return int(self.brain_meta().get("level", 1))
+
+    def start_train_view(self):
+        self.train_view_level = self.train_level()
+        self.watch_level_n_saved = getattr(self, "watch_level_n", 6)
+        self.new_train_round()
+
+    def new_train_round(self):
+        n = self.train_level()
+        self.train_view_level = n
+        base = int(self.rng.integers(1 << 30))
+        self.flyers = []
+        route = RouteMap()
+        for i in range(self.cfg["rockets"]):
+            lv = make_level(n, np.random.default_rng(base))
+            r2 = np.random.default_rng(base + i + 1)
+            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4), 2.5, W - 2.5)), float(r2.uniform(22, 27)))
+            lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
+            if n == 1:
+                lv.spawn = (float(np.clip(lv.pad_x + r2.uniform(-3, 3), 2.5, W - 2.5)), float(r2.uniform(14, 20)))
+            if self._spawn_blocked(lv):
+                continue
+            self.flyers.append(Flyer(lv, self.policy, route if not lv.pad_vx else None))
+        if not self.flyers:
+            self.flyers.append(Flyer(make_level(n, np.random.default_rng(base)), self.policy))
+        self.level = self.flyers[0].rocket.level
+        self.round_wait = 0
+
+    def update_train(self):
+        for f in self.flyers:
+            f.step()
+        if all(f.rocket.done for f in self.flyers):
+            self.round_wait += 1
+            if self.round_wait > 40:
+                self.new_train_round()
+
+    # ------------------------------------------------------------ watch
+    def start_watch(self):
+        self.watch_attempts = getattr(self, "watch_attempts", 0)
+        self.watch_landed = getattr(self, "watch_landed", 0)
+        self.new_watch_round()
+
+    def new_watch_round(self):
+        self.level = make_level(self.watch_level_n, self.rng)
+        self.flyers = []
+        route = RouteMap()
+        base_seed = self.rng.integers(1 << 30)
+        for i in range(self.cfg["rockets"]):
+            lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
+            spawn_rng = np.random.default_rng(base_seed + i + 1)
+            lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4), 2.5, W - 2.5)),
+                        float(spawn_rng.uniform(22, 27)))
+            lv.spawn_v = (float(spawn_rng.uniform(-1.5, 1.5)), float(spawn_rng.uniform(-2, 0)))
+            lv.spawn_angle = float(spawn_rng.uniform(-0.15, 0.15))
+            if self._spawn_blocked(lv):
+                continue
+            self.flyers.append(Flyer(lv, self.policy, route if not lv.pad_vx else None))
+        if not self.flyers:
+            lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
+            self.flyers.append(Flyer(lv, self.policy))
+        self.level = self.flyers[0].rocket.level
+        self.round_counted = False
+        self.round_wait = 0
+
+    @staticmethod
+    def _spawn_blocked(lv):
+        sx, sy = lv.spawn
+        for x0, y0, x1, y1 in lv.obstacles:
+            if x0 - 1 < sx < x1 + 1 and y0 - 1.5 < sy < y1 + 1.5:
+                return True
+        return False
+
+    def update_watch(self):
+        for f in self.flyers:
+            f.step()
+        if all(f.rocket.done for f in self.flyers):
+            if not self.round_counted:
+                self.round_counted = True
+                self.watch_attempts += len(self.flyers)
+                self.watch_landed += sum(f.rocket.result == "landed" for f in self.flyers)
+            self.round_wait += 1
+            if self.round_wait > 50:
+                self.new_watch_round()
+
+    # ------------------------------------------------------------ replay
+    def start_replay(self):
+        self.ckpts = sorted(glob.glob(os.path.join(self.brain, "checkpoints", "*.npz")))
+        self.replay_seed = int(self.rng.integers(1 << 30))
+        self.replay_idx = 0
+        self.replay_landed_shown = 0
+        self.replay_policies = {}
+        self.new_replay_batch()
+
+    def replay_policy(self, idx):
+        if idx not in self.replay_policies:
+            self.replay_policies[idx] = NumpyPolicy(self.ckpts[idx])
+        return self.replay_policies[idx]
+
+    def new_replay_batch(self):
+        if not self.ckpts:
+            self.flyers = []
+            return
+        idx = min(self.replay_idx, len(self.ckpts) - 1)
+        pol = self.replay_policy(idx)
+        route = RouteMap()
+        self.flyers = []
+        for i in range(5):
+            lv = make_level(self.replay_level_n, np.random.default_rng(self.replay_seed))
+            r2 = np.random.default_rng(self.replay_seed + 1000 * self.replay_idx + i)
+            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3), 2.5, W - 2.5)), lv.spawn[1])
+            lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
+            if self._spawn_blocked(lv):
+                continue
+            self.flyers.append(Flyer(lv, pol, route if not lv.pad_vx else None))
+        self.level = self.flyers[0].rocket.level if self.flyers else make_level(6, self.rng)
+        self.round_wait = 0
+        self.round_counted = False
+
+    def update_replay(self):
+        for f in self.flyers:
+            f.step()
+        if self.flyers and all(f.rocket.done for f in self.flyers):
+            if not self.round_counted:
+                self.round_counted = True
+                self.replay_landed_shown += sum(f.rocket.result == "landed" for f in self.flyers)
+            self.round_wait += 1
+            if self.round_wait > 30:
+                if self.replay_idx < len(self.ckpts) - 1:
+                    self.replay_idx += 1
+                self.new_replay_batch()
+
+    def replay_meta(self):
+        if not self.ckpts:
+            return {}
+        return self.replay_policy(min(self.replay_idx, len(self.ckpts) - 1)).meta
+
+    # ------------------------------------------------------------ sandbox
+    def start_sandbox(self):
+        if self.edit is None:
+            self.edit = Level(pad_x=13.0, pad_top=3.0, pad_w=3.0, spawn=(5.0, 26.0),
+                              obstacles=[(0.0, 14.0, 7.0, 14.5), (10.5, 14.0, 20.0, 14.5)])
+        self.edit_pad_speed = getattr(self, "edit_pad_speed", 0.0)
+        self.auto_relaunch = getattr(self, "auto_relaunch", True)
+        self.sandbox_results = getattr(self, "sandbox_results", [0, 0])
+        self.launch()
+
+    def launch(self):
+        lv = self.edit
+        lv.spawn_v = (0.0, -1.0)
+        lv.spawn_angle = 0.0
+        lv.pad_vx = self.edit_pad_speed
+        self.flyers = [Flyer(lv, self.policy)]
+        self.level = lv
+        self.round_counted = False
+        self.round_wait = 0
+
+    def level_changed(self):
+        for f in self.flyers:
+            f.rocket.refresh_level()
+
+    def update_sandbox(self):
+        for f in self.flyers:
+            f.step()
+        if self.flyers and self.flyers[0].rocket.done:
+            if not self.round_counted:
+                self.round_counted = True
+                self.sandbox_results[1] += 1
+                self.sandbox_results[0] += self.flyers[0].rocket.result == "landed"
+            self.round_wait += 1
+            if self.auto_relaunch and self.round_wait > 45:
+                self.launch()
+
+    def sandbox_mouse_down(self, pos, button):
+        x, y = self.s2w(*pos)
+        if not (0 <= x <= W and 0 <= y <= H):
+            return
+        lv = self.edit
+        sx, sy = lv.spawn
+        if button == 1:
+            if math.hypot(x - sx, y - sy) < 1.5:
+                self.drag = ("spawn", x - sx, y - sy)
+                return
+            px0, py0, px1, py1 = lv.pad_rect()
+            if px0 - 0.3 <= x <= px1 + 0.3 and py0 - 0.6 <= y <= py1 + 0.6:
+                self.drag = ("pad", x - lv.pad_x, y - lv.pad_top)
+                return
+            for i, (x0, y0, x1, y1) in enumerate(lv.obstacles):
+                if x0 <= x <= x1 and y0 - 0.2 <= y <= y1 + 0.2:
+                    self.drag = ("move", i, x - x0, y - y0)
+                    return
+            self.drag = ("draw", x, y, x, y)
+        elif button == 3:
+            for i, (x0, y0, x1, y1) in enumerate(lv.obstacles):
+                if x0 <= x <= x1 and y0 - 0.2 <= y <= y1 + 0.2:
+                    lv.obstacles.pop(i)
+                    self.level_changed()
+                    return
+
+    def sandbox_mouse_move(self, pos):
+        if not self.drag:
+            return
+        x, y = self.s2w(*pos)
+        x, y = min(max(x, 0), W), min(max(y, 0), H)
+        lv = self.edit
+        kind = self.drag[0]
+        if kind == "spawn":
+            lv.spawn = (min(max(x - self.drag[1], 1.5), W - 1.5), min(max(y - self.drag[2], 3), H - 2))
+        elif kind == "pad":
+            lv.pad_x = min(max(x - self.drag[1], lv.pad_w / 2), W - lv.pad_w / 2)
+            lv.pad_top = min(max(y - self.drag[2], 0.5), H - 4)
+            self.level_changed()
+        elif kind == "move":
+            i, dx, dy = self.drag[1:]
+            x0, y0, x1, y1 = lv.obstacles[i]
+            nx0, ny0 = x - dx, y - dy
+            lv.obstacles[i] = (nx0, ny0, nx0 + x1 - x0, ny0 + y1 - y0)
+            self.level_changed()
+        elif kind == "draw":
+            self.drag = ("draw", self.drag[1], self.drag[2], x, y)
+
+    def sandbox_mouse_up(self):
+        if self.drag and self.drag[0] == "draw":
+            _, x0, y0, x1, y1 = self.drag
+            r = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            if r[2] - r[0] > 0.3 and r[3] - r[1] > 0.3:
+                self.edit.obstacles.append(r)
+                self.level_changed()
+        self.drag = None
+
+    def sandbox_preset(self, kind):
+        lv = self.edit
+        if kind == "clear":
+            lv.obstacles = []
+        elif kind == "gap":
+            gx = float(self.rng.uniform(2, 14))
+            lv.obstacles = [(0.0, 14.0, gx, 14.5), (gx + 3.5, 14.0, W, 14.5)]
+            lv.pad_top = min(lv.pad_top, 8.0)
+        elif kind == "random":
+            lv2 = make_level(8, self.rng)
+            lv.obstacles, lv.pad_x, lv.pad_top, lv.pad_w = lv2.obstacles, lv2.pad_x, lv2.pad_top, lv2.pad_w
+        self.level_changed()
+
+    # ------------------------------------------------------------ updates
+    def check_updates(self, manual=False):
+        self.update_status = "Checking for updates..."
+
+        def work():
+            try:
+                info = updater.check_latest()
+                if info["newer"]:
+                    self.update_info = info
+                    self.update_dismissed = False
+                    self.update_status = f"Version {info['version']} is available."
+                    if self.cfg["auto_install_updates"] and info["url"] and updater.is_frozen():
+                        self.install_update()
+                else:
+                    self.update_status = f"You're on the latest version ({__version__})."
+            except Exception as e:  # network down, repo private, rate limited...
+                self.update_status = f"Couldn't check for updates ({type(e).__name__})."
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def install_update(self):
+        info = self.update_info
+        if not info or not info.get("url"):
+            self.update_status = "This release has no exe attached yet."
+            return
+        if not updater.is_frozen():
+            self.update_status = "Running from source: use 'git pull' to update."
+            return
+
+        def work():
+            try:
+                self.update_status = "Downloading update..."
+                updater.install(info["url"], progress=lambda p: setattr(self, "update_progress", p))
+            except Exception as e:
+                self.update_status = f"Update failed: {e}"
+                self.update_progress = None
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ drawing
+    def _make_stripes(self):
+        s = pygame.Surface((1400, 400))
+        s.fill(YELLOW)
+        for x in range(-400, 1400, 22):
+            pygame.draw.polygon(s, BLACK, [(x, 400), (x + 11, 400), (x + 411, 0), (x + 400, 0)])
+        return s
+
+    def draw_world(self):
+        scr = self.screen
+        area = pygame.Rect(self.ox, self.oy, W * self.scale, H * self.scale)
+        pygame.draw.rect(scr, BG, area)
+        step = 2.5
+        for i in range(int(W / step)):
+            for j in range(int(H / step)):
+                if (i * 7 + j * 3) % 5 == 0:
+                    pygame.draw.rect(scr, GRID_DARK, self.world_rect(
+                        (i * step, j * step, (i + 1) * step, (j + 1) * step)))
+        for i in range(int(W / step) + 1):
+            x, _ = self.w2s(i * step, 0)
+            pygame.draw.line(scr, GRID_C, (x, area.top), (x, area.bottom))
+        for j in range(int(H / step) + 1):
+            _, y = self.w2s(0, j * step)
+            pygame.draw.line(scr, GRID_C, (area.left, y), (area.right, y))
+        # side posts
+        for x in (0, W):
+            sx, _ = self.w2s(x, 0)
+            pygame.draw.rect(scr, (150, 158, 170), (sx - 4 if x else sx, area.top, 4, area.height))
+        lv = self.level
+        for r in lv.obstacles:
+            rect = self.world_rect(r)
+            scr.blit(self.stripes, rect.topleft, pygame.Rect(0, 0, rect.w, rect.h))
+            pygame.draw.rect(scr, (70, 70, 74), rect, 1)
+        # pad
+        pr = self.world_rect(lv.pad_rect())
+        pygame.draw.rect(scr, (180, 184, 192), pr.move(0, 3))
+        pygame.draw.rect(scr, (45, 48, 56), pr)
+        n = max(2, int(pr.w / 18))
+        for k in range(n):
+            cx = pr.left + (k + 0.5) * pr.w / n
+            pygame.draw.rect(scr, YELLOW, (cx - 4, pr.top + 3, 8, 4))
+        if lv.wind:
+            self.draw_wind(lv.wind)
+
+    def draw_wind(self, wind):
+        t = pygame.time.get_ticks() / 1000
+        for k in range(10):
+            y = H * (0.15 + 0.08 * k)
+            x = (k * 3.7 + t * wind * 2) % W
+            a = self.w2s(x, y)
+            b = self.w2s(x - math.copysign(1.5, wind), y)
+            pygame.draw.line(self.screen, (140, 170, 220), a, b, 2)
+            pygame.draw.line(self.screen, (140, 170, 220), a,
+                             (a[0] - math.copysign(6, wind), a[1] - 4), 2)
+
+    def draw_rocket(self, r, alpha=255, rays=False):
+        surf = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA) if alpha < 255 else self.screen
+        c, s = math.cos(r.a), math.sin(r.a)
+
+        def tp(px, py):
+            return self.w2s(r.x + c * px - s * py, r.y + s * px + c * py)
+
+        if rays and not r.done:
+            d = ray_distances(r.x, r.y, r.all_rects)
+            ang = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
+            for k in range(N_RAYS):
+                end = self.w2s(r.x + math.cos(ang[k]) * d[k], r.y + math.sin(ang[k]) * d[k])
+                pygame.draw.line(surf, (120, 160, 230), self.w2s(r.x, r.y), end, 1)
+        # flame
+        if not r.done and r.throttle > 0.02:
+            ln = 0.5 + 1.6 * r.throttle * (0.85 + 0.15 * math.sin(pygame.time.get_ticks() * 0.05))
+            g = r.gimbal
+            base_l, base_r = tp(-0.18, -1.05), tp(0.18, -1.05)
+            tip = tp(math.sin(g) * ln, -1.05 - math.cos(g) * ln)
+            pygame.draw.polygon(surf, (250, 120, 30, alpha), [base_l, base_r, tip])
+            tip2 = tp(math.sin(g) * ln * 0.55, -1.05 - math.cos(g) * ln * 0.55)
+            pygame.draw.polygon(surf, (255, 220, 90, alpha), [tp(-0.1, -1.05), tp(0.1, -1.05), tip2])
+        # legs
+        for side in (-1, 1):
+            pygame.draw.line(surf, (*BLACK, alpha), tp(side * 0.22, -0.55), tp(side * 0.6, -1.15), 3)
+        # body
+        body = [tp(-0.25, -0.95), tp(0.25, -0.95), tp(0.25, 0.95), tp(-0.25, 0.95)]
+        pygame.draw.polygon(surf, (*YELLOW, alpha), body)
+        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.25, 0.8), tp(0.25, 0.8), tp(0.25, 1.0), tp(-0.25, 1.0)])
+        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.25, 0.2), tp(0.25, 0.2), tp(0.25, 0.3), tp(-0.25, 0.3)])
+        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.2, -0.95), tp(0.2, -0.95), tp(0.14, -1.1), tp(-0.14, -1.1)])
+        if r.result == "crashed":
+            cx, cy = self.w2s(r.x, r.y)
+            pygame.draw.circle(surf, (*RED, min(alpha, 160)), (cx, cy), 10, 3)
+        if alpha < 255:
+            self.screen.blit(surf, (0, 0))
+
+    def draw_flyers(self):
+        for f in self.flyers:
+            if self.cfg["trails"] and len(f.trail) > 1:
+                pts = [self.w2s(*p) for p in f.trail[::2]]
+                if len(pts) > 1:
+                    col = (150, 200, 160) if f.rocket.result == "landed" else (200, 205, 215)
+                    pygame.draw.lines(self.screen, col, False, pts, 1)
+        for f in self.flyers:
+            r = f.rocket
+            if r.done and r.result != "landed":
+                self.draw_rocket(r, alpha=int(70 * f.fade + 20))
+        for f in self.flyers:
+            r = f.rocket
+            if not r.done or r.result == "landed":
+                self.draw_rocket(r, rays=self.cfg["show_rays"] and len(self.flyers) <= 2)
+
+    def text(self, s, pos, font=None, color=INK, anchor="topleft"):
+        t = (font or self.f_small).render(s, True, color)
+        rect = t.get_rect(**{anchor: pos})
+        self.screen.blit(t, rect)
+        return rect
+
+    def draw_counter(self, big, small, title):
+        x, y = self.w2s(0.6, H - 0.6)
+        if title:
+            self.text(title, (self.w2s(W / 2, 0)[0], y + 4), self.f_med, INK, "midtop")
+            y += 30
+        self.text(big, (x, y), self.f_huge)
+        self.text(small, (x + 2, y + 48), self.f_small, GREEN)
+
+    # ------------------------------------------------------------ panel
+    def panel_buttons(self):
+        x0 = WIN_W - PANEL_W + 16
+        bw = PANEL_W - 32
+        btns = []
+        y = TOP_H + 150
+        if self.screen_name == "train":
+            btns.append(Button((x0, TOP_H + 56, bw, 40),
+                               lambda: "Stop training" if self.training() else "Start training",
+                               lambda: self.stop_training() if self.training() else self.start_training(),
+                               toggle=self.training))
+            btns.append(Button((x0, WIN_H - 52, bw, 32),
+                               lambda: "Click again to wipe all progress" if self.confirm_reset else "Reset brain",
+                               self.reset_brain))
+        elif self.screen_name in ("watch", "replay"):
+            attr = "watch_level_n" if self.screen_name == "watch" else "replay_level_n"
+
+            def setlv(n, a=attr):
+                setattr(self, a, n)
+                (self.new_watch_round if a == "watch_level_n" else self.start_replay)()
+
+            for n in LEVEL_NAMES:
+                col, row = (n - 1) % 2, (n - 1) // 2
+                btns.append(Button((x0 + col * (bw // 2 + 4), y + row * 38, bw // 2 - 4, 32),
+                                   f"{n}. {LEVEL_NAMES[n]}", lambda n=n: setlv(n),
+                                   toggle=lambda n=n, a=attr: getattr(self, a) == n))
+            y += 4 * 38 + 12
+            if self.screen_name == "watch":
+                btns.append(Button((x0, y, bw, 32), "New layout", self.new_watch_round))
+            else:
+                btns.append(Button((x0, y, bw // 2 - 4, 32), "Restart", self.start_replay))
+                btns.append(Button((x0 + bw // 2 + 4, y, bw // 2 - 4, 32), "Skip ahead",
+                                   lambda: (setattr(self, "replay_idx", min(self.replay_idx + 5, len(self.ckpts) - 1)),
+                                            self.new_replay_batch())))
+        elif self.screen_name == "sandbox":
+            y = TOP_H + 250
+            btns.append(Button((x0, y, bw, 34), "Launch rocket", self.launch))
+            y += 42
+            btns.append(Button((x0, y, bw, 32), "Auto relaunch", lambda: setattr(self, "auto_relaunch", not self.auto_relaunch),
+                               toggle=lambda: self.auto_relaunch))
+            y += 60
+            for i, (label, kind) in enumerate([("Gap", "gap"), ("Random", "random"), ("Clear", "clear")]):
+                btns.append(Button((x0 + i * (bw // 3 + 2), y, bw // 3 - 4, 32), label,
+                                   lambda k=kind: self.sandbox_preset(k)))
+            y += 52
+
+            def wind(d):
+                self.edit.wind = round(min(max(self.edit.wind + d, -3.0), 3.0), 1)
+
+            def pad_w(d):
+                self.edit.pad_w = round(min(max(self.edit.pad_w + d, 1.6), 6.0), 1)
+                self.level_changed()
+
+            def pad_speed(d):
+                self.edit_pad_speed = round(min(max(self.edit_pad_speed + d, -2.0), 2.0), 1)
+                for f in self.flyers:
+                    f.rocket.level.pad_vx = self.edit_pad_speed
+
+            for label, fn, step in [("Wind", wind, 0.5), ("Pad width", pad_w, 0.2), ("Pad speed", pad_speed, 0.25)]:
+                btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: f(-s)))
+                btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: f(s)))
+                y += 38
+        elif self.screen_name == "settings":
+            y = TOP_H + 90
+            cfg = self.cfg
+
+            def flip(k):
+                cfg[k] = not cfg[k]
+                settings.save(cfg)
+
+            def bump(k, d, lo, hi):
+                cfg[k] = min(max(cfg[k] + d, lo), hi)
+                settings.save(cfg)
+
+            for label, key in [("Check for updates when the app opens", "check_updates_on_start"),
+                               ("Install updates automatically", "auto_install_updates"),
+                               ("Show flight trails", "trails"),
+                               ("Show sensor rays (1-2 rockets)", "show_rays")]:
+                btns.append(Button((x0 + bw - 70, y, 70, 30), lambda k=key: "On" if cfg[k] else "Off",
+                                   lambda k=key: flip(k), toggle=lambda k=key: cfg[k]))
+                y += 40
+            for label, key, lo, hi in [("Rockets in Watch", "rockets", 1, 12), ("Simulation speed", "speed", 1, 8),
+                                       ("Training processes", "train_workers", 0, 32)]:
+                btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda k=key, a=lo, b=hi: bump(k, -1, a, b)))
+                btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda k=key, a=lo, b=hi: bump(k, 1, a, b)))
+                y += 40
+            y += 40
+            btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
+            if self.update_info:
+                btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
+                                   self.install_update))
+        return btns
+
+    def draw_panel(self, mouse):
+        scr = self.screen
+        px = WIN_W - PANEL_W
+        pygame.draw.rect(scr, PANEL, (px, TOP_H, PANEL_W, WIN_H - TOP_H))
+        pygame.draw.line(scr, LINE, (px, TOP_H), (px, WIN_H))
+        x0 = px + 16
+        y = TOP_H + 16
+        name = self.screen_name
+        if name == "train":
+            m = self.brain_meta()
+            self.text("Train the AI", (x0, y), self.f_med)
+            status = self.train_status
+            if self.training() and self.train_sps:
+                status += f", {self.train_sps:,.0f} steps/s"
+            for i, chunk in enumerate(self.wrap(status, PANEL_W - 32)):
+                self.text(chunk, (x0, TOP_H + 106 + i * 20), color=MUTED)
+            yy = TOP_H + 152
+            lvl = int(m.get("level", 1))
+            for label, val in [("Practice steps", f"{m.get('timesteps', 0):,}"),
+                               ("Attempts", f"{m.get('episodes', 0):,}"),
+                               ("Landings", f"{m.get('landings', 0):,}"),
+                               ("Unlocked level", f"{lvl}. {LEVEL_NAMES[lvl]}")]:
+                self.text(label, (x0, yy), color=MUTED)
+                self.text(val, (WIN_W - 16, yy), anchor="topright")
+                yy += 22
+            yy += 12
+            self.text("Recent landing rate per level (needs 70%)", (x0, yy), color=MUTED)
+            yy += 24
+            rates = m.get("rates", {})
+            bar_w = PANEL_W - 32 - 150
+            for n in LEVEL_NAMES:
+                r = rates.get(str(n))
+                col = INK if n <= lvl else (180, 184, 192)
+                self.text(f"{n}. {LEVEL_NAMES[n]}", (x0, yy), color=col)
+                bx = x0 + 140
+                pygame.draw.rect(scr, (230, 233, 238), (bx, yy + 4, bar_w, 10))
+                if r is not None:
+                    pygame.draw.rect(scr, GREEN if r >= 0.7 else YELLOW, (bx, yy + 4, int(bar_w * r), 10))
+                    self.text(f"{r * 100:.0f}%", (WIN_W - 16, yy), anchor="topright")
+                pygame.draw.line(scr, RED, (bx + int(bar_w * 0.7), yy + 2), (bx + int(bar_w * 0.7), yy + 16))
+                yy += 22
+            yy += 10
+            for line in self.train_log[-4:]:
+                self.text(line, (x0, yy), color=GREEN)
+                yy += 20
+            if not m:
+                for i, chunk in enumerate(self.wrap("The rocket hasn't learned anything yet. Press Start training "
+                                                    "and watch: it will crash a lot before it figures it out.", PANEL_W - 32)):
+                    self.text(chunk, (x0, yy + i * 20), color=MUTED)
+        elif name == "watch":
+            self.text("Watch the AI", (x0, y), self.f_med)
+            self.text(f"Level: {self.watch_level_n}. {LEVEL_NAMES[self.watch_level_n]}", (x0, y + 30))
+            rate = self.watch_landed / self.watch_attempts * 100 if self.watch_attempts else 0
+            self.text(f"Landed {self.watch_landed} of {self.watch_attempts} ({rate:.0f}%)", (x0, y + 52))
+            self.text("Pick a level:", (x0, y + 110), color=MUTED)
+        elif name == "replay":
+            m = self.replay_meta()
+            self.text("Training Replay", (x0, y), self.f_med)
+            if self.ckpts:
+                self.text(f"Checkpoint {self.replay_idx + 1} of {len(self.ckpts)}", (x0, y + 30))
+                self.text(f"Trained for {m.get('timesteps', 0):,} steps", (x0, y + 52))
+                self.text(f"Curriculum level reached: {m.get('level', '?')}", (x0, y + 74))
+            else:
+                for i, chunk in enumerate(self.wrap("No checkpoints yet. Train for a while and a snapshot "
+                                                    "is saved every 100,000 steps.", PANEL_W - 32)):
+                    self.text(chunk, (x0, y + 30 + i * 20), color=MUTED)
+            self.text("Level to replay:", (x0, y + 110), color=MUTED)
+        elif name == "sandbox":
+            self.text("Sandbox", (x0, y), self.f_med)
+            lines = ["Drag the pad to move it.", "Drag empty space to draw a block.",
+                     "Drag a block to move it.", "Right-click a block to delete it.",
+                     "Drag the blue circle to move", "the launch point."]
+            for i, line in enumerate(lines):
+                self.text(line, (x0, y + 30 + i * 21), color=MUTED)
+            ok, n = self.sandbox_results
+            self.text(f"Landed {ok} of {n}", (x0, y + 168))
+            self.text("Presets", (x0, TOP_H + 330), color=MUTED)
+            yy = TOP_H + 404
+            for label, val in [("Wind", f"{self.edit.wind:+.1f}"), ("Pad width", f"{self.edit.pad_w:.1f} m"),
+                               ("Pad speed", f"{self.edit_pad_speed:+.2f} m/s")]:
+                self.text(f"{label}: {val}", (x0, yy + 6))
+                yy += 38
+        elif name == "settings":
+            self.text("Settings", (x0, y), self.f_med)
+            self.text(f"Version {__version__}", (x0, y + 30), color=MUTED)
+            yy = TOP_H + 96
+            for label in ["Check for updates on open", "Install updates automatically",
+                          "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
+                          "Training CPU processes"]:
+                self.text(label, (x0, yy))
+                yy += 40
+            self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
+            self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 296), anchor="topright")
+            tw = self.cfg.get("train_workers", 0)
+            self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
+            self.text("Applies next time training starts.", (x0, TOP_H + 362), color=MUTED)
+            msg = self.update_status
+            if self.update_progress is not None:
+                msg = f"Downloading... {self.update_progress * 100:.0f}%"
+            for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
+                self.text(chunk, (x0, TOP_H + 500 + i * 20), color=MUTED)
+        for b in self.buttons:
+            b.draw(scr, self.f_small, mouse)
+
+    def wrap(self, msg, width):
+        words, lines, cur = msg.split(), [], ""
+        for w_ in words:
+            test = (cur + " " + w_).strip()
+            if self.f_small.size(test)[0] > width and cur:
+                lines.append(cur)
+                cur = w_
+            else:
+                cur = test
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def draw_update_banner(self, mouse):
+        if not self.update_info or self.update_dismissed or self.screen_name == "settings":
+            return []
+        rect = pygame.Rect(WIN_W - PANEL_W + 10, WIN_H - 96, PANEL_W - 20, 86)
+        pygame.draw.rect(self.screen, (255, 248, 225), rect, border_radius=4)
+        pygame.draw.rect(self.screen, YELLOW, rect, 1, border_radius=4)
+        self.text(f"Update available: {self.update_info['version']}", (rect.x + 12, rect.y + 10), self.f_med)
+        b1 = Button((rect.x + 12, rect.y + 44, 160, 30), "Install and restart", self.install_update)
+        b2 = Button((rect.x + 180, rect.y + 44, 100, 30), "Later",
+                    lambda: setattr(self, "update_dismissed", True))
+        for b in (b1, b2):
+            b.draw(self.screen, self.f_small, mouse)
+        return [b1, b2]
+
+    # ------------------------------------------------------------ loop
+    def frame(self, events):
+        self.poll_training()
+        mouse = pygame.mouse.get_pos()
+        self.buttons = self.panel_buttons()
+        for e in events:
+            if e.type == pygame.MOUSEBUTTONDOWN:
+                if any(b.click(e.pos) for b in self.tabs + self.buttons + getattr(self, "banner", [])):
+                    continue
+                if self.screen_name == "sandbox":
+                    self.sandbox_mouse_down(e.pos, e.button)
+            elif e.type == pygame.MOUSEMOTION and self.screen_name == "sandbox":
+                self.sandbox_mouse_move(e.pos)
+            elif e.type == pygame.MOUSEBUTTONUP and self.screen_name == "sandbox":
+                self.sandbox_mouse_up()
+            elif e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE and self.screen_name == "sandbox":
+                self.launch()
+        self.buttons = self.panel_buttons()
+
+        speed = self.cfg["speed"] if self.screen_name != "replay" else max(2, self.cfg["speed"])
+        for _ in range(speed):
+            {"train": self.update_train, "watch": self.update_watch, "replay": self.update_replay,
+             "sandbox": self.update_sandbox, "settings": self.update_train}[self.screen_name]()
+
+        self.screen.fill((255, 255, 255))
+        self.draw_world()
+        self.draw_flyers()
+        name = self.screen_name
+        if name in ("train", "settings"):
+            m = self.brain_meta()
+            n = self.train_view_level
+            self.draw_counter(f"#{m.get('episodes', 0):,}", f"{m.get('landings', 0):,} landings",
+                              f"AI Rocket learns Level {n}: {LEVEL_NAMES[n]}")
+        elif name == "watch":
+            rate = self.watch_landed
+            self.draw_counter(f"#{self.watch_attempts:,}", f"{rate:,} landings",
+                              f"Level {self.watch_level_n}: {LEVEL_NAMES[self.watch_level_n]}")
+        elif name == "replay":
+            m = self.replay_meta()
+            self.draw_counter(f"#{m.get('episodes', 0):,}", f"{m.get('landings', 0):,} landings during training",
+                              f"AI Rocket learns Level {self.replay_level_n}: {LEVEL_NAMES[self.replay_level_n]}")
+        elif name == "sandbox":
+            sx, sy = self.w2s(*self.edit.spawn)
+            pygame.draw.circle(self.screen, ACCENT, (sx, sy), int(1.2 * self.scale), 1)
+            if self.drag and self.drag[0] == "draw":
+                _, x0, y0, x1, y1 = self.drag
+                r = self.world_rect((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+                pygame.draw.rect(self.screen, ACCENT, r, 2)
+        # top bar
+        pygame.draw.rect(self.screen, (255, 255, 255), (0, 0, WIN_W, TOP_H))
+        pygame.draw.line(self.screen, LINE, (0, TOP_H), (WIN_W, TOP_H))
+        for t in self.tabs:
+            t.draw(self.screen, self.f_small, mouse)
+        self.draw_panel(mouse)
+        self.banner = self.draw_update_banner(mouse)
+
+    def run(self, max_frames=None, screenshot=None):
+        frames = 0
+        while True:
+            events = pygame.event.get()
+            if any(e.type == pygame.QUIT for e in events):
+                self.stop_training(wait=True)
+                break
+            self.frame(events)
+            pygame.display.flip()
+            self.clock.tick(60)
+            frames += 1
+            if max_frames and frames >= max_frames:
+                if screenshot:
+                    pygame.image.save(self.screen, screenshot)
+                break
+        pygame.quit()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--selftest" in args:
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        app = App(selftest=True)
+        out = args[args.index("--selftest") + 1] if len(args) > args.index("--selftest") + 1 else None
+        for screen in ("watch", "replay", "sandbox", "settings"):
+            app.goto(screen)
+            app.run_frames = 0
+            for _ in range(120):
+                app.frame([])
+            if out:
+                pygame.image.save(app.screen, f"{out}_{screen}.png")
+        print("selftest ok")
+        return
+    App().run()

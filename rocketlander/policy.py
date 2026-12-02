@@ -1,0 +1,36 @@
+"""Runs a trained policy with plain numpy (no PyTorch needed in the .exe)."""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+
+
+class NumpyPolicy:
+    def __init__(self, path):
+        data = np.load(path, allow_pickle=False)
+        n = int(data["n_layers"])
+        self.weights = [(data[f"w{i}"], data[f"b{i}"]) for i in range(n)]
+        self.meta = json.loads(str(data["meta"])) if "meta" in data else {}
+
+    @classmethod
+    def from_weights(cls, flat, meta=None):
+        self = cls.__new__(cls)
+        self.weights = [(flat[2 * i], flat[2 * i + 1]) for i in range(len(flat) // 2)]
+        self.meta = meta or {}
+        return self
+
+    @classmethod
+    def untrained(cls, seed=0):
+        from .ppo import Agent
+        from .sim import OBS_DIM
+        return cls.from_weights(Agent(OBS_DIM, 2, seed=seed).actor_weights(), {"untrained": True})
+
+    def act(self, obs):
+        x = np.asarray(obs, dtype=np.float32)
+        last = len(self.weights) - 1
+        for i, (w, b) in enumerate(self.weights):
+            x = x @ w + b
+            if i < last:
+                x = np.tanh(x)
+        return np.clip(x, -1, 1)

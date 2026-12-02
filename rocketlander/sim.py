@@ -1,0 +1,299 @@
+"""2D rocket landing simulator. Pure numpy so the .exe stays small.
+
+Coordinates: metres, x to the right, y up. The world is W wide and H tall.
+Rocket angle 0 means upright, positive means tilted counter-clockwise.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+W, H = 20.0, 30.0
+G = 9.8
+MAX_THRUST = 18.0          # m/s^2 at full throttle
+MAX_GIMBAL = 0.15          # radians
+DT = 1.0 / 30.0
+SUBSTEPS = 2
+MAX_STEPS = 600
+ANG_DAMP = 0.6
+MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
+
+HALF_LEN = 1.0
+HALF_WID = 0.25
+LEG_TIPS = np.array([[-0.6, -1.15], [0.6, -1.15]])
+BODY_PTS = np.array([[0.0, 1.0], [-0.25, 0.5], [0.25, 0.5], [-0.25, -0.9], [0.25, -0.9],
+                     [-0.6, -1.15], [0.6, -1.15]])
+LAND_HEIGHT = 1.15         # centre of mass height above the pad when standing on it
+
+PAD_THICK = 0.3
+N_RAYS = 16
+RAY_MAX = 12.0
+K_OBS = 4
+GRID = 0.5
+MARGIN_X, MARGIN_Y = 0.8, 1.2
+
+SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
+
+OBS_DIM = 8 + 5 + 3 + N_RAYS + 4 * K_OBS
+
+BOUNDS = np.array([[-5, -5, 0, H + 5], [W, -5, W + 5, H + 5],
+                   [-5, -5, W + 5, 0], [-5, H, W + 5, H + 5]], dtype=float)
+
+
+@dataclass
+class Level:
+    """Everything that describes a layout. Obstacles are rects (x0, y0, x1, y1)."""
+    pad_x: float = 10.0          # pad centre x
+    pad_top: float = 2.0         # pad top surface y
+    pad_w: float = 4.0
+    pad_vx: float = 0.0          # pad horizontal speed (bounces between pad_range)
+    pad_range: tuple = (2.0, 18.0)
+    obstacles: list = field(default_factory=list)
+    wind: float = 0.0            # horizontal acceleration m/s^2
+    spawn: tuple = (10.0, 26.0)
+    spawn_v: tuple = (0.0, 0.0)
+    spawn_angle: float = 0.0
+    name: str = ""
+
+    def pad_rect(self):
+        return (self.pad_x - self.pad_w / 2, self.pad_top - PAD_THICK,
+                self.pad_x + self.pad_w / 2, self.pad_top)
+
+
+class RouteMap:
+    """Shortest route distance to the pad around obstacles (a cost-weighted distance field)."""
+
+    def __init__(self):
+        self.ny, self.nx = int(H / GRID), int(W / GRID)
+        ys = (np.arange(self.ny) + 0.5) * GRID
+        xs = (np.arange(self.nx) + 0.5) * GRID
+        self.cx, self.cy = np.meshgrid(xs, ys)
+        self.dist = None
+        self.key = None
+
+    def build(self, level: Level, solids: np.ndarray):
+        key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids.tobytes())
+        if key == self.key:
+            return
+        self.key = key
+        cost = np.ones((self.ny, self.nx))
+        for x0, y0, x1, y1 in solids:
+            near = ((self.cx > x0 - MARGIN_X) & (self.cx < x1 + MARGIN_X) &
+                    (self.cy > y0 - MARGIN_Y) & (self.cy < y1 + MARGIN_Y))
+            cost[near] = np.maximum(cost[near], 40.0)
+            inside = (self.cx > x0) & (self.cx < x1) & (self.cy > y0) & (self.cy < y1)
+            cost[inside] = 1000.0
+        d = np.full((self.ny, self.nx), np.inf)
+        ty = min(int((level.pad_top + LAND_HEIGHT) / GRID), self.ny - 1)
+        x0 = level.pad_x - level.pad_w / 2 + 0.4
+        x1 = level.pad_x + level.pad_w / 2 - 0.4
+        cols = np.where((self.cx[0] >= x0) & (self.cx[0] <= x1))[0]
+        if len(cols) == 0:
+            cols = [min(max(int(level.pad_x / GRID), 0), self.nx - 1)]
+        d[ty, cols] = 0.0
+        ny, nx = self.ny, self.nx
+        cp = np.pad(cost, 1, constant_values=1000.0)
+        shifts = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+                  (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414)]
+        edges = [(1 + dy, 1 + dx, step * GRID * (cost + cp[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx]) / 2)
+                 for dy, dx, step in shifts]
+        dp = np.pad(d, 1, constant_values=np.inf)
+        inner = dp[1:-1, 1:-1]
+        tmp = np.empty_like(d)
+        for _ in range(400):
+            before = inner.copy()
+            for oy, ox, wgt in edges:
+                np.add(dp[oy:oy + ny, ox:ox + nx], wgt, out=tmp)
+                np.minimum(inner, tmp, out=inner)
+            if np.array_equal(before, inner):
+                break
+        d = inner.copy()
+        d[~np.isfinite(d)] = d[np.isfinite(d)].max() + 50
+        self.dist = d
+        gy, gx = np.gradient(d, GRID)
+        n = np.hypot(gx, gy) + 1e-9
+        self.dir = np.stack([-gx / n, -gy / n], axis=-1)
+
+    def query(self, x, y):
+        fx = min(max(x / GRID - 0.5, 0), self.nx - 1.001)
+        fy = min(max(y / GRID - 0.5, 0), self.ny - 1.001)
+        j, i = int(fx), int(fy)
+        tx, ty = fx - j, fy - i
+        d = self.dist
+        val = ((1 - tx) * (1 - ty) * d[i, j] + tx * (1 - ty) * d[i, j + 1] +
+               (1 - tx) * ty * d[i + 1, j] + tx * ty * d[i + 1, j + 1])
+        di = self.dir[int(round(fy)), int(round(fx))]
+        return float(val), float(di[0]), float(di[1])
+
+
+def ray_distances(ox, oy, rects):
+    ang = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
+    dx, dy = np.cos(ang)[:, None], np.sin(ang)[:, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ix = np.where(np.abs(dx) < 1e-9, 1e9, 1.0 / dx)
+        iy = np.where(np.abs(dy) < 1e-9, 1e9, 1.0 / dy)
+        tx1, tx2 = (rects[:, 0] - ox) * ix, (rects[:, 2] - ox) * ix
+        ty1, ty2 = (rects[:, 1] - oy) * iy, (rects[:, 3] - oy) * iy
+    tmin = np.maximum(np.minimum(tx1, tx2), np.minimum(ty1, ty2))
+    tmax = np.minimum(np.maximum(tx1, tx2), np.maximum(ty1, ty2))
+    hit = tmax >= np.maximum(tmin, 0)
+    t = np.where(hit, np.maximum(tmin, 0), RAY_MAX)
+    return np.minimum(t.min(axis=1), RAY_MAX)
+
+
+class Rocket:
+    """One rocket flying in one level."""
+
+    def __init__(self, level: Level, route: RouteMap | None = None):
+        self.level = level
+        self.route = route or RouteMap()
+        self.reset()
+
+    # ---- setup -------------------------------------------------------
+    def reset(self):
+        lv = self.level
+        self.x, self.y = lv.spawn
+        self.vx, self.vy = lv.spawn_v
+        self.a, self.w = lv.spawn_angle, 0.0
+        self.throttle, self.gimbal = 0.0, 0.0
+        self.steps = 0
+        self.done = False
+        self.result = None     # "landed", "crashed", "timeout"
+        self.fuel_used = 0.0
+        self.refresh_level()
+        self.phi = self.potential()
+
+    def refresh_level(self):
+        """Call after changing the level (moving the pad, adding obstacles)."""
+        lv = self.level
+        self.obs_rects = np.array(lv.obstacles, dtype=float).reshape(-1, 4)
+        self.pad = np.array([lv.pad_rect()])
+        self.solids = np.vstack([self.obs_rects, self.pad])
+        self.all_rects = np.vstack([BOUNDS, self.solids])
+        self.route.build(lv, self.solids)
+
+    # ---- physics -----------------------------------------------------
+    def body_points(self, pts):
+        c, s = math.cos(self.a), math.sin(self.a)
+        return np.stack([self.x + c * pts[:, 0] - s * pts[:, 1],
+                         self.y + s * pts[:, 0] + c * pts[:, 1]], axis=1)
+
+    def step(self, action):
+        if self.done:
+            return 0.0
+        thr = float(np.clip((action[0] + 1) / 2, 0, 1))
+        gim = float(np.clip(action[1], -1, 1)) * MAX_GIMBAL
+        self.throttle, self.gimbal = thr, gim
+        lv = self.level
+        h = DT / SUBSTEPS
+        for _ in range(SUBSTEPS):
+            T = thr * MAX_THRUST
+            ax = -T * math.sin(self.a + gim) + lv.wind
+            ay = T * math.cos(self.a + gim) - G
+            alpha = -thr * math.sin(gim) / math.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - ANG_DAMP * self.w
+            self.vx += ax * h
+            self.vy += ay * h
+            self.w += alpha * h
+            self.x += self.vx * h
+            self.y += self.vy * h
+            self.a += self.w * h
+        self.a = (self.a + math.pi) % (2 * math.pi) - math.pi
+        self.fuel_used += thr * DT
+        # moving pad
+        if lv.pad_vx:
+            lv.pad_x += lv.pad_vx * DT
+            lo, hi = lv.pad_range
+            if lv.pad_x - lv.pad_w / 2 < lo or lv.pad_x + lv.pad_w / 2 > hi:
+                lv.pad_vx = -lv.pad_vx
+                lv.pad_x = min(max(lv.pad_x, lo + lv.pad_w / 2), hi - lv.pad_w / 2)
+            self.pad[0] = lv.pad_rect()
+            self.solids[-1] = self.pad[0]
+            self.all_rects[-1] = self.pad[0]
+            self.route.build(lv, self.solids)
+        self.steps += 1
+        reward = -0.02 * thr - 0.01
+        self._check_contacts()
+        if self.done:
+            if self.result == "landed":
+                reward += 100.0 + 20.0 * (1 - abs(self.x - lv.pad_x) / (lv.pad_w / 2))
+            else:
+                reward -= 80.0
+            return reward
+        if self.steps >= MAX_STEPS:
+            self.done, self.result = True, "timeout"
+            return reward - 30.0
+        phi = self.potential()
+        reward += phi - self.phi
+        self.phi = phi
+        return reward
+
+    def potential(self):
+        d, _, _ = self.route.query(self.x, self.y)
+        near = math.exp(-d / 4.0)
+        vrel = math.hypot(self.vx - self.level.pad_vx, self.vy)
+        danger = max(0.0, 2.5 - self.clearance())
+        return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * abs(self.a) - 0.5 * abs(self.w)
+                - 3.0 * danger)
+
+    def clearance(self):
+        """Distance from the rocket's centre to the nearest block or side wall (not the pad or floor)."""
+        c = min(self.x, W - self.x, H - self.y)
+        if len(self.obs_rects):
+            r = self.obs_rects
+            qx = np.clip(self.x, r[:, 0], r[:, 2])
+            qy = np.clip(self.y, r[:, 1], r[:, 3])
+            c = min(c, float(np.hypot(qx - self.x, qy - self.y).min()))
+        return c - 0.6
+
+    def _check_contacts(self):
+        pts = self.body_points(BODY_PTS)
+        r = self.all_rects
+        inside = ((pts[:, None, 0] > r[None, :, 0]) & (pts[:, None, 0] < r[None, :, 2]) &
+                  (pts[:, None, 1] > r[None, :, 1]) & (pts[:, None, 1] < r[None, :, 3]))
+        if not inside.any():
+            return
+        pad_hit = inside[:, -1]
+        other_hit = inside[:, :-1].any()
+        if other_hit:
+            self.done, self.result = True, "crashed"
+            return
+        # only the pad was touched: did we land?
+        lv = self.level
+        legs = self.body_points(LEG_TIPS)
+        px0, _, px1, _ = lv.pad_rect()
+        legs_on = (legs[:, 0] >= px0).all() and (legs[:, 0] <= px1).all()
+        only_legs = not pad_hit[:5].any()
+        soft = (abs(self.vx - lv.pad_vx) < SAFE_VX and self.vy > -SAFE_VY and
+                abs(self.a) < SAFE_ANGLE and abs(self.w) < SAFE_SPIN)
+        self.done = True
+        self.result = "landed" if (legs_on and only_legs and soft) else "crashed"
+        if self.result == "landed":
+            self.y = lv.pad_top + LAND_HEIGHT
+            self.vx = self.vy = self.w = 0.0
+            self.a = 0.0
+
+    # ---- what the AI sees -------------------------------------------
+    def observe(self):
+        lv = self.level
+        d, gx, gy = self.route.query(self.x, self.y)
+        rays = ray_distances(self.x, self.y, self.all_rects) / RAY_MAX
+        o = [self.vx / 10, self.vy / 10, math.sin(self.a), math.cos(self.a), self.w / 3,
+             self.x / W * 2 - 1, self.y / H * 2 - 1, lv.wind / 3,
+             (lv.pad_x - self.x) / 10, (lv.pad_top + LAND_HEIGHT - self.y) / 10,
+             lv.pad_vx / 3, lv.pad_w / 4, (self.vx - lv.pad_vx) / 10,
+             gx, gy, min(d, 60) / 30]
+        o.extend(rays.tolist())
+        feats = np.zeros((K_OBS, 4))
+        if len(self.obs_rects):
+            r = self.obs_rects
+            qx = np.clip(self.x, r[:, 0], r[:, 2])
+            qy = np.clip(self.y, r[:, 1], r[:, 3])
+            dist = np.hypot(qx - self.x, qy - self.y)
+            for k, idx in enumerate(np.argsort(dist)[:K_OBS]):
+                x0, y0, x1, y1 = r[idx]
+                feats[k] = [((x0 + x1) / 2 - self.x) / 10, ((y0 + y1) / 2 - self.y) / 10,
+                            (x1 - x0) / 20, (y1 - y0) / 20]
+        o.extend(feats.ravel().tolist())
+        return np.clip(np.array(o, dtype=np.float32), -5, 5)

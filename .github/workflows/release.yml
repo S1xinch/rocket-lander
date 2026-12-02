@@ -1,0 +1,55 @@
+name: Build exe and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Check tag matches app version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
+          TAG="${GITHUB_REF_NAME#v}"
+          if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
+
+      - name: Self test
+        run: python main.py --selftest
+
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --windowed --name RocketLander
+          --icon assets/icon.ico
+          --add-data "assets;assets"
+          main.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RocketLander
+          path: dist/RocketLander.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RocketLander.exe
+          generate_release_notes: true

@@ -1,0 +1,94 @@
+"""Random level generators, from easy to hard (the curriculum)."""
+from __future__ import annotations
+
+import numpy as np
+
+from .sim import H, W, Level, PAD_THICK
+
+LEVEL_NAMES = {
+    1: "Easy Pad",
+    2: "Pad Anywhere",
+    3: "Narrow Pad",
+    4: "Wind",
+    5: "Obstacles",
+    6: "Through the Gap",
+    7: "Moving Pad",
+    8: "Everything",
+}
+
+
+def _spawn(rng, lv, x_range=(2.5, W - 2.5), y_range=(23.0, 27.0)):
+    lv.spawn = (float(rng.uniform(*x_range)), float(rng.uniform(*y_range)))
+    lv.spawn_v = (float(rng.uniform(-1.5, 1.5)), float(rng.uniform(-2.0, 0.0)))
+    lv.spawn_angle = float(rng.uniform(-0.15, 0.15))
+
+
+def _pad(rng, lv, width, y_range=(1.0, 8.0)):
+    lv.pad_w = float(width)
+    lv.pad_x = float(rng.uniform(1.0 + width / 2, W - 1.0 - width / 2))
+    lv.pad_top = float(rng.uniform(*y_range))
+
+
+def _blocks(rng, lv, n):
+    """Random blocks in the middle band that never cover the pad or the spawn."""
+    px0, py0, px1, py1 = lv.pad_rect()
+    tries = 0
+    while len(lv.obstacles) < n and tries < 50:
+        tries += 1
+        w, h = rng.uniform(1.5, 6.0), rng.uniform(0.8, 3.0)
+        x0 = rng.uniform(0, W - w)
+        y0 = rng.uniform(lv.pad_top + 3.0, max(lv.pad_top + 3.5, 17.0))
+        r = (float(x0), float(y0), float(x0 + w), float(y0 + h))
+        sx, sy = lv.spawn
+        if r[0] - 2.0 < sx < r[2] + 2.0 and r[1] - 4.0 < sy < r[3] + 4.0:
+            continue
+        if r[0] < px1 + 1 and r[2] > px0 - 1 and r[1] < py1 + 3:
+            continue
+        lv.obstacles.append(r)
+
+
+def _gap(rng, lv):
+    """A full-width barrier with one hole in it, pad underneath (like the video)."""
+    gy = float(rng.uniform(12.0, 17.0))
+    gw = float(rng.uniform(2.8, 4.5))
+    gx = float(rng.uniform(1.5, W - 1.5 - gw))
+    lv.obstacles += [(0.0, gy, gx, gy + 0.5), (gx + gw, gy, W, gy + 0.5)]
+    _pad(rng, lv, rng.uniform(2.0, 3.5), y_range=(1.0, gy - 5.0))
+    return gy
+
+
+def make_level(n: int, rng: np.random.Generator) -> Level:
+    lv = Level(name=LEVEL_NAMES.get(n, "?"))
+    if n == 1:
+        _pad(rng, lv, 4.0, (1.0, 4.0))
+        _spawn(rng, lv, (lv.pad_x - 3, lv.pad_x + 3), (14.0, 20.0))
+        lv.spawn = (float(np.clip(lv.spawn[0], 2.5, W - 2.5)), lv.spawn[1])
+    elif n in (2, 3, 4):
+        _pad(rng, lv, 3.5 if n != 3 else rng.uniform(1.6, 2.2))
+        _spawn(rng, lv)
+        if n == 4:
+            lv.wind = float(rng.uniform(-2.5, 2.5))
+    elif n == 5:
+        _pad(rng, lv, rng.uniform(2.2, 3.5))
+        _spawn(rng, lv)
+        _blocks(rng, lv, int(rng.integers(1, 4)))
+    elif n == 6:
+        _gap(rng, lv)
+        _spawn(rng, lv)
+    elif n == 7:
+        _pad(rng, lv, rng.uniform(2.5, 3.5))
+        lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.5, 1.5))
+        _spawn(rng, lv)
+    else:
+        if rng.random() < 0.5:
+            _gap(rng, lv)
+        else:
+            _pad(rng, lv, rng.uniform(2.0, 3.5))
+        _spawn(rng, lv)
+        if not lv.obstacles:
+            _blocks(rng, lv, int(rng.integers(0, 3)))
+        if rng.random() < 0.5:
+            lv.wind = float(rng.uniform(-2.0, 2.0))
+        if rng.random() < 0.4:
+            lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.3, 1.0))
+    return lv

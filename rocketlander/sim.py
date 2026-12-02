@@ -82,7 +82,7 @@ class RouteMap:
         for x0, y0, x1, y1 in solids:
             near = ((self.cx > x0 - MARGIN_X) & (self.cx < x1 + MARGIN_X) &
                     (self.cy > y0 - MARGIN_Y) & (self.cy < y1 + MARGIN_Y))
-            cost[near] = np.maximum(cost[near], 40.0)
+            cost[near] = np.maximum(cost[near], 4.0)
             inside = (self.cx > x0) & (self.cx < x1) & (self.cy > y0) & (self.cy < y1)
             cost[inside] = 1000.0
         d = np.full((self.ny, self.nx), np.inf)
@@ -110,11 +110,26 @@ class RouteMap:
             if np.array_equal(before, inner):
                 break
         d = inner.copy()
+        # route arrow: follow the cheapest next cell a few steps ahead and point at it
+        cands = np.stack([dp[oy:oy + ny, ox:ox + nx] + wgt for oy, ox, wgt in edges])
+        best = np.argmin(cands, axis=0)
+        offs = np.array([(dy, dx) for dy, dx, _ in shifts])
+        iy, ix = np.indices((ny, nx))
+        par_y = np.clip(iy + offs[best, 0], 0, ny - 1)
+        par_x = np.clip(ix + offs[best, 1], 0, nx - 1)
+        at_goal = d <= 0
+        par_y[at_goal], par_x[at_goal] = iy[at_goal], ix[at_goal]
+        wy, wx = iy, ix
+        for _ in range(6):
+            wy, wx = par_y[wy, wx], par_x[wy, wx]
+        vx = self.cx[wy, wx] - self.cx
+        vy = self.cy[wy, wx] - self.cy
+        n = np.hypot(vx, vy)
+        vx = np.where(n > 0, vx / np.maximum(n, 1e-9), 0.0)
+        vy = np.where(n > 0, vy / np.maximum(n, 1e-9), -1.0)
+        self.dir = np.stack([vx, vy], axis=-1)
         d[~np.isfinite(d)] = d[np.isfinite(d)].max() + 50
         self.dist = d
-        gy, gx = np.gradient(d, GRID)
-        n = np.hypot(gx, gy) + 1e-9
-        self.dir = np.stack([-gx / n, -gy / n], axis=-1)
 
     def query(self, x, y):
         fx = min(max(x / GRID - 0.5, 0), self.nx - 1.001)

@@ -15,6 +15,7 @@ import os
 import queue
 import sys
 import threading
+import urllib.error
 
 import numpy as np
 import pygame
@@ -514,7 +515,10 @@ class App:
                         self.install_update()
                 else:
                     self.update_status = f"You're on the latest version ({__version__})."
-            except Exception as e:  # network down, repo private, rate limited...
+            except urllib.error.HTTPError as e:
+                self.update_status = ("No releases published yet." if e.code == 404
+                                      else f"Couldn't check for updates (HTTP {e.code}).")
+            except Exception as e:  # network down, rate limited...
                 self.update_status = f"Couldn't check for updates ({type(e).__name__})."
 
         threading.Thread(target=work, daemon=True).start()
@@ -960,8 +964,36 @@ class App:
         pygame.quit()
 
 
+def train_check(seconds):
+    """Headless check that background training starts, learns and stops (used by CI)."""
+    import tempfile
+    import time
+    brain = tempfile.mkdtemp(prefix="rl_brain_")
+    ctx = mp.get_context("spawn")
+    cmd, out = ctx.Queue(), ctx.Queue()
+    p = ctx.Process(target=trainer.background, args=(brain, cmd, out, 2))
+    p.start()
+    steps, t0 = 0, time.time()
+    while time.time() - t0 < seconds:
+        try:
+            msg = out.get(timeout=1)
+            steps = msg.get("meta", {}).get("timesteps", steps)
+        except queue.Empty:
+            if not p.is_alive():
+                break
+    cmd.put("stop")
+    p.join(timeout=20)
+    ok = steps > 0 and os.path.exists(os.path.join(brain, "policy.npz"))
+    print(f"train check: {steps} steps, saved={ok}")
+    if not ok:
+        sys.exit(1)
+
+
 def main():
     args = sys.argv[1:]
+    if "--train-check" in args:
+        train_check(float(args[args.index("--train-check") + 1]))
+        return
     if "--selftest" in args:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         app = App(selftest=True)

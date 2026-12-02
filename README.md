@@ -58,7 +58,7 @@ and a small cost for fuel. Measuring "closer" along the route instead of in a st
 what stops it from getting stuck pushing against the ceiling above the pad.
 
 Training uses PPO (Proximal Policy Optimization) with a curriculum: it only unlocks the next level
-once it lands 70% of the time on the current one. PPO is written in plain numpy in
+once it lands 70% of the time on the current one (60% from level 5 up, since those are harder). PPO is written in plain numpy in
 `rocketlander/ppo.py`, with the backprop done by hand, so the exe doesn't need PyTorch and stays small.
 
 | Level | What changes |

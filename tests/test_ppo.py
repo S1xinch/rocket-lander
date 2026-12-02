@@ -1,0 +1,36 @@
+import numpy as np
+
+from rocketlander.ppo import Agent
+
+
+def numeric_check(agent, obs, act, old_logp, adv, ret, param, idx):
+    eps = 1e-6
+    orig = param[idx]
+    def total():
+        g, s = agent.losses_and_grads(obs, act, old_logp, adv, ret)
+        return s["pi_loss"] + 0.5 * s["v_loss"]
+    param[idx] = orig + eps
+    up = total()
+    param[idx] = orig - eps
+    down = total()
+    param[idx] = orig
+    return (up - down) / (2 * eps)
+
+
+def test_hand_written_gradients_match_numeric():
+    rng = np.random.default_rng(0)
+    agent = Agent(6, 2, hidden=(8, 8), seed=1)
+    agent.actor.params[-2] += rng.normal(0, 0.3, agent.actor.params[-2].shape)
+    obs = rng.normal(size=(16, 6))
+    mu, _ = agent.actor.forward(obs)
+    act = mu + rng.normal(0, 0.5, mu.shape)
+    old_logp = agent.log_prob(act, mu) + rng.normal(0, 0.05, 16)   # small ratio changes, inside clip
+    adv = rng.normal(size=16)
+    ret = rng.normal(size=16)
+    grads, _ = agent.losses_and_grads(obs, act, old_logp, adv, ret)
+    params = agent.all_params()
+    for k in [0, 1, 4, 5, 6, 9, len(params) - 1]:
+        p = params[k]
+        idx = tuple(rng.integers(0, s) for s in p.shape)
+        num = numeric_check(agent, obs, act, old_logp, adv, ret, p, idx)
+        assert abs(num - grads[k][idx]) < 1e-5 + 1e-3 * abs(num), (k, num, grads[k][idx])

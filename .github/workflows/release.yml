@@ -1,8 +1,8 @@
 name: Build exe and release
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -24,15 +24,18 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Check tag matches app version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'release'
         shell: bash
         run: |
           APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${{ github.event.release.tag_name }}"
+          TAG="${TAG#v}"
           if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
 
       - name: Self test
-        run: python main.py --selftest
+        run: |
+          python main.py --selftest
+          python main.py --train-check 40
 
       - name: Build exe
         run: >
@@ -48,8 +51,7 @@ jobs:
           path: dist/RocketLander.exe
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/RocketLander.exe
-          generate_release_notes: true

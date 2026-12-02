@@ -92,14 +92,15 @@ python train.py --reset         # start again from nothing
 
 ## Releasing a new version
 
-1. Change `__version__` in `rocketlander/__init__.py`, for example to `0.2.0`.
-2. Commit, then tag and push:
-   ```
-   git tag v0.2.0
-   git push origin main --tags
-   ```
-3. GitHub Actions builds `RocketLander.exe` on Windows and attaches it to a new release.
-   Everyone's app picks it up next time it opens.
+1. Change `__version__` in `rocketlander/__init__.py`, for example to `0.2.0`, commit and push.
+2. On GitHub go to **Releases > Draft a new release**, type the tag `v0.2.0` (choose
+   "Create new tag on publish"), add a title and notes, and click **Publish release**.
+   Or from a terminal: `gh release create v0.2.0 --generate-notes`
+3. GitHub Actions builds `RocketLander.exe` on Windows (about 3 minutes) and attaches it to that
+   release. Everyone's app picks it up next time it opens.
+
+The build refuses to publish if the tag doesn't match `__version__`, so the app never offers
+an "update" to the version it's already on.
 
 ## Project layout
 

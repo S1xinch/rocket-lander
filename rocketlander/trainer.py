@@ -27,8 +27,9 @@ PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
 BATCH_TARGET = 8192       # steps per learning round, whatever the number of processes (bigger rounds learn slower)
-GPU_ENVS = 1024           # NVIDIA GPU mode: many rockets at once...
-GPU_ROLLOUT_STEPS = 16    # ...in short bursts, so a learning round stays ~16k steps
+GPU_ENVS = 512            # NVIDIA GPU mode: many rockets at once...
+GPU_ROLLOUT_STEPS = 32    # ...in bursts long enough to see landings coming; a learning round stays ~16k steps
+GPU_UPDATE = dict(epochs=5, minibatch=2048, target_kl=0.01)   # self-adjusting learning rate
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
@@ -45,8 +46,7 @@ class EnvSet:
         self.sim = BatchSim(n, xp)
         self.levels = [0] * n
         self.pool = collections.defaultdict(list)    # level -> [(layout, route map)]
-        for i in range(n):
-            self.reset_one(i)
+        self.reset_many(range(n))
 
     def pick(self):
         if self.rng.random() < 0.5:
@@ -54,8 +54,20 @@ class EnvSet:
         return int(self.rng.integers(1, self.max_level + 1))
 
     def reset_one(self, i):
-        """New episode for rocket i. Layouts come from a pool so their route maps (the slow part) get reused;
+        self.reset_many([i])
+
+    def reset_many(self, idxs):
+        """New episodes. Layouts come from a pool so their route maps (the slow part) get reused;
         each reuse gets a fresh start position, and the pool slowly refreshes so variety keeps growing."""
+        lvs, routes = [], []
+        for i in idxs:
+            lv, route, n = self.choose()
+            lvs.append(lv)
+            routes.append(route)
+            self.levels[i] = n
+        self.sim.set_levels(list(idxs), lvs, routes)
+
+    def choose(self):
         n = self.pick()
         pool = self.pool[n]
         if len(pool) < POOL_SIZE or self.rng.random() < POOL_REFRESH:
@@ -67,9 +79,7 @@ class EnvSet:
         else:
             entry = pool[int(self.rng.integers(len(pool)))]
         layout, route = entry
-        lv = respawn(copy.deepcopy(layout), n, self.rng)
-        self.sim.set_level(i, lv, route)
-        self.levels[i] = n
+        return respawn(copy.deepcopy(layout), n, self.rng), route, n
 
     def rollout(self, agent, n_steps):
         E, xp = self.sim.n, self.xp
@@ -91,7 +101,7 @@ class EnvSet:
                     rew[timeout] += GAMMA * agent.value(obs[timeout])
                 for i in ended:
                     episodes.append((self.levels[i], RESULT_NAMES[int(res_h[i])]))
-                    self.reset_one(i)
+                self.reset_many(ended)
                 done_buf[t, xp.asarray(ended)] = 1.0
                 obs = self.sim.observe()
             rew_buf[t] = rew
@@ -138,6 +148,7 @@ class Trainer:
         self.envs_per_worker = envs_per_worker or max(2, -(-BATCH_TARGET // (n_workers * ROLLOUT_STEPS)))
         self.seed = seed if seed is not None else int(time.time()) % 100000
         self.agent = Agent(OBS_DIM, 2, seed=self.seed, xp=self.xp)
+        self.update_kw = dict(GPU_UPDATE) if device == "gpu" else {}
         self.progress = {"timesteps": 0, "episodes": 0, "landings": 0, "level": 1,
                          "updates": 0, "hist": {}, "next_ckpt": 0}
         self.lock = None
@@ -236,15 +247,15 @@ class Trainer:
             p["episodes"] += 1
             p["landings"] += ok
         # learning rate eases from 3e-4 to 1e-4 over the first 30M steps, then stays put
-        self.agent.opt.lr = 3e-4 - 2e-4 * min(1.0, p["timesteps"] / 30e6)
+        if not self.update_kw.get("target_kl"):
+            self.agent.opt.lr = 3e-4 - 2e-4 * min(1.0, p["timesteps"] / 30e6)
         # smooth-control training starts once landing is learned (level 2), easing in over 2M steps
         if p["level"] >= 2:
             p.setdefault("caps_from", p["timesteps"])
             self.agent.caps_scale = min(1.0, (p["timesteps"] - p["caps_from"]) / 2e6)
         else:
             self.agent.caps_scale = 0.0
-        stats = (self.agent.update(batch, epochs=5, minibatch=4096) if self.device == "gpu"
-                 else self.agent.update(batch))
+        stats = self.agent.update(batch, **self.update_kw)
         n = len(batch["obs"])
         p["timesteps"] += n
         p["updates"] += 1

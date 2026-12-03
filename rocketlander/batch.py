@@ -60,40 +60,63 @@ class BatchSim:
         return xp.concatenate([xp.broadcast_to(self.BOUNDS, (self.n, 4, 4)), self.blocks,
                                self.pad_rects()[:, None]], axis=1)
 
-    def _route(self, i):
-        lv = self.levels[i]
-        r = self.routes[i]
-        solids = np.vstack([np.array(lv.obstacles, dtype=float).reshape(-1, 4), [lv.pad_rect()]])
-        r.build(lv, solids)
-        if self.route_src[i] is not r.dist:          # copy only when this rocket's map actually changed
-            self.dist[i], self.dir[i] = self.xp.asarray(r.dist), self.xp.asarray(r.dir)
-            self.route_src[i] = r.dist
+    def _routes(self, idxs):
+        """Bring the given rockets' route maps up to date, copying only the ones that changed, all at once."""
+        changed, dists, dirs = [], [], []
+        for i in idxs:
+            lv, r = self.levels[i], self.routes[i]
+            solids = np.vstack([np.array(lv.obstacles, dtype=float).reshape(-1, 4), [lv.pad_rect()]])
+            r.build(lv, solids)
+            if self.route_src[i] is not r.dist:
+                changed.append(i)
+                dists.append(r.dist)
+                dirs.append(r.dir)
+                self.route_src[i] = r.dist
+        if changed:
+            xp = self.xp
+            k = xp.asarray(np.array(changed))
+            self.dist[k] = xp.asarray(np.stack(dists))
+            self.dir[k] = xp.asarray(np.stack(dirs))
 
     def set_level(self, i, lv: Level, route: RouteMap | None = None):
         """Put a fresh rocket in env i on level lv. Pass the layout's route map to reuse it."""
-        if len(lv.obstacles) > K_MAX:
-            raise ValueError(f"at most {K_MAX} blocks per level")
-        self.levels[i] = lv
-        self.routes[i] = route if route is not None else RouteMap()
-        self.x[i], self.y[i] = lv.spawn
-        self.vx[i], self.vy[i] = lv.spawn_v
-        self.a[i], self.w[i] = lv.spawn_angle, 0.0
-        self.thr[i] = self.gim[i] = 0.0
-        self.steps[i] = 0
-        self.wind[i], self.pad_x[i], self.pad_top[i] = lv.wind, lv.pad_x, lv.pad_top
-        self.pad_w[i], self.pad_vx[i] = lv.pad_w, lv.pad_vx
-        self.pad_lo[i], self.pad_hi[i] = lv.pad_range
-        blocks = np.tile(FAR, (K_MAX, 1))
-        valid = np.zeros(K_MAX, dtype=bool)
-        k = len(lv.obstacles)
-        if k:
-            blocks[:k] = lv.obstacles
-            valid[:k] = True
-        self.blocks[i] = self.xp.asarray(blocks)
-        self.valid[i] = self.xp.asarray(valid)
-        self.route_src[i] = None if route is None else self.route_src[i]
-        self._route(i)
-        self.phi[i] = self.potential()[i]
+        self.set_levels([i], [lv], [route])
+
+    def set_levels(self, idxs, lvs, routes):
+        """Fresh rockets in several envs at once (one copy to the GPU per field instead of one per rocket)."""
+        xp, n = self.xp, len(idxs)
+        f = lambda: np.zeros(n)
+        x, y, vx, vy, a = f(), f(), f(), f(), f()
+        wind, pad_x, pad_top, pad_w, pad_vx, lo, hi = f(), f(), f(), f(), f(), f(), f()
+        blocks = np.tile(FAR, (n, K_MAX, 1))
+        valid = np.zeros((n, K_MAX), dtype=bool)
+        for k, (i, lv, route) in enumerate(zip(idxs, lvs, routes)):
+            if len(lv.obstacles) > K_MAX:
+                raise ValueError(f"at most {K_MAX} blocks per level")
+            self.levels[i] = lv
+            self.routes[i] = route if route is not None else RouteMap()
+            if route is None:
+                self.route_src[i] = None
+            x[k], y[k] = lv.spawn
+            vx[k], vy[k] = lv.spawn_v
+            a[k] = lv.spawn_angle
+            wind[k], pad_x[k], pad_top[k], pad_w[k], pad_vx[k] = lv.wind, lv.pad_x, lv.pad_top, lv.pad_w, lv.pad_vx
+            lo[k], hi[k] = lv.pad_range
+            m = len(lv.obstacles)
+            if m:
+                blocks[k, :m] = lv.obstacles
+                valid[k, :m] = True
+        I = xp.asarray(np.array(idxs))
+        for name, val in (("x", x), ("y", y), ("vx", vx), ("vy", vy), ("a", a), ("wind", wind),
+                          ("pad_x", pad_x), ("pad_top", pad_top), ("pad_w", pad_w), ("pad_vx", pad_vx),
+                          ("pad_lo", lo), ("pad_hi", hi), ("blocks", blocks), ("valid", valid)):
+            getattr(self, name)[I] = xp.asarray(val)
+        self.w[I] = 0.0
+        self.thr[I] = 0.0
+        self.gim[I] = 0.0
+        self.steps[I] = 0
+        self._routes(idxs)
+        self.phi[I] = self.potential()[I]
 
     # ---------------------------------------------------------------- helpers
     def route_query(self):
@@ -186,7 +209,7 @@ class BatchSim:
             for k, i in enumerate(moving):
                 lv = self.levels[i]
                 lv.pad_x, lv.pad_vx = float(px[k]), float(pv[k])
-                self._route(i)
+            self._routes(moving)
 
         self.steps += 1
         reward = -0.05 * thr - 0.03

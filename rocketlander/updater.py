@@ -119,6 +119,18 @@ def download(url, dest, progress=None):
         raise RuntimeError("Download looks incomplete, update cancelled.")
 
 
+def fresh_env():
+    """Environment for starting the new version as a separate app.
+
+    A packaged app keeps notes in its environment about the temporary folder it unpacked into.
+    If the restarted app inherits them it tries to run from the old copy's folder, which is being
+    deleted, and fails with "Failed to start embedded python interpreter". So drop them."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("_PYI") or k.startswith("_MEIPASS") or k == "TCL_LIBRARY" or k == "TK_LIBRARY")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def swap_script(pid, new_dir, app_dir, exe, tmp):
     """Windows batch file: wait for this app to close, copy the new files over it, start it again.
     Copies over (robocopy /E), never mirrors, so nothing else in the folder can be deleted."""
@@ -149,7 +161,7 @@ def install_gpu_edition(url, progress=None):
     with open(bat, "w") as f:
         f.write(swap_script(os.getpid(), new_dir, app_dir, sys.executable, tmp))
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=fresh_env())
     os._exit(0)
 
 
@@ -175,7 +187,7 @@ def install(url, progress=None):
             shutil.rmtree(old)
         os.replace(app, old)
         shutil.move(new, app)
-        subprocess.Popen(["open", "-n", app])
+        subprocess.Popen(["open", "-n", app], env=fresh_env())
     else:
         new = os.path.join(folder, "RocketLander.new.exe")
         download(url, new, progress)
@@ -183,5 +195,5 @@ def install(url, progress=None):
             os.remove(old)
         os.replace(app, old)
         os.replace(new, app)
-        subprocess.Popen([app], close_fds=True)
+        subprocess.Popen([app], close_fds=True, env=fresh_env())
     os._exit(0)

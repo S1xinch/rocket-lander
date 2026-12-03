@@ -77,3 +77,12 @@ def test_gpu_edition_update_unzips_and_schedules_safe_swap(tmp_path, monkeypatch
     assert "/MIR" not in bat and "/E" in bat                 # copies over, never deletes the user's other files
     assert str(app_dir) in bat and "RocketLander-GPU.exe" in bat
     assert exe.read_text() == "old"                           # nothing touched until the app has closed
+
+
+def test_restart_drops_old_app_environment(monkeypatch):
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI123")
+    monkeypatch.setenv("_MEIPASS2", r"C:\Temp\_MEI123")
+    monkeypatch.setenv("PATH", "keep-me")
+    env = updater.fresh_env()
+    assert "_PYI_APPLICATION_HOME_DIR" not in env and "_MEIPASS2" not in env
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["PATH"] == "keep-me"

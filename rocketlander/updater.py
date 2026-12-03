@@ -11,6 +11,7 @@ the same way (old one becomes RocketLander.app.old) and reopens it.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -39,7 +40,13 @@ def _ssl_context():
 
 SSL = _ssl_context()
 IS_MAC = sys.platform == "darwin"
-ASSET = "RocketLander-mac.zip" if IS_MAC else "RocketLander.exe"
+GPU_EDITION = os.path.basename(sys.executable).lower().startswith("rocketlander-gpu")
+if IS_MAC:
+    ASSET = "RocketLander-mac.zip"
+elif GPU_EDITION:
+    ASSET = "RocketLander-GPU-windows.zip"
+else:
+    ASSET = "RocketLander.exe"
 
 
 def is_frozen():
@@ -112,6 +119,40 @@ def download(url, dest, progress=None):
         raise RuntimeError("Download looks incomplete, update cancelled.")
 
 
+def swap_script(pid, new_dir, app_dir, exe, tmp):
+    """Windows batch file: wait for this app to close, copy the new files over it, start it again.
+    Copies over (robocopy /E), never mirrors, so nothing else in the folder can be deleted."""
+    return "\r\n".join([
+        "@echo off",
+        ":wait",
+        f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)',
+        f'robocopy "{new_dir}" "{app_dir}" /E /IS /IT /NFL /NDL /NJH /NJS /NP >nul',
+        f'start "" "{exe}"',
+        f'rmdir /s /q "{tmp}"',
+        'del "%~f0"',
+    ])
+
+
+def install_gpu_edition(url, progress=None):
+    import zipfile
+    tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+    zipf = os.path.join(tmp, ASSET)
+    download(url, zipf, progress)
+    with zipfile.ZipFile(zipf) as z:
+        z.extractall(os.path.join(tmp, "new"))
+    found = glob.glob(os.path.join(tmp, "new", "**", "RocketLander-GPU.exe"), recursive=True)
+    if not found:
+        raise RuntimeError("Update zip has no RocketLander-GPU.exe in it.")
+    new_dir = os.path.dirname(found[0])
+    app_dir = os.path.dirname(sys.executable)
+    bat = os.path.join(tmp, "swap.bat")
+    with open(bat, "w") as f:
+        f.write(swap_script(os.getpid(), new_dir, app_dir, sys.executable, tmp))
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+    os._exit(0)
+
+
 def install(url, progress=None):
     """Download and swap in the new version, then restart. Only works for the packaged app."""
     if not is_frozen():
@@ -119,6 +160,9 @@ def install(url, progress=None):
     app = app_path()
     old = old_path(app)
     folder = os.path.dirname(app)
+    if GPU_EDITION:
+        install_gpu_edition(url, progress)
+        return
     if IS_MAC:
         tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
         zipf = os.path.join(tmp, ASSET)

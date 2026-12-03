@@ -10,6 +10,8 @@ Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/re
 
 **Windows:** get `RocketLander.exe` and run it. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
+**Windows with an NVIDIA graphics card:** get `RocketLander-GPU-windows.zip` instead, unzip it anywhere and run `RocketLander-GPU.exe` inside the folder. It's a much bigger download (it carries NVIDIA's libraries) and trains on the graphics card. Settings shows whether it found your card; if it can't use it, it trains on the CPU.
+
 **Mac (M1 or newer):** get `RocketLander.dmg`, open it and drag Rocket Lander into Applications. It isn't signed with an Apple developer account, so the first time macOS will say it can't check the app. Close that, go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
 
 ### Updates
@@ -60,7 +62,7 @@ Training uses PPO with a curriculum. It has to land 70% of the time on a level b
 
 ## Training on an NVIDIA GPU (experimental)
 
-From source, with an NVIDIA card and recent drivers:
+The easiest way is the GPU edition download above. From source, with an NVIDIA card and recent drivers:
 
 ```
 pip install -r requirements.txt "cupy-cuda12x[ctk]"
@@ -90,7 +92,7 @@ python train.py --reset         # start over from nothing
 
 1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`), commit and push.
 2. On GitHub go to **Releases > Draft a new release**, type `v0.2.0` as the tag, pick "Create new tag on publish", and hit **Publish release**. From a terminal, `gh release create v0.2.0 --generate-notes` does the same.
-3. GitHub Actions builds `RocketLander.exe` on Windows and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
+3. GitHub Actions builds `RocketLander.exe` and `RocketLander-GPU-windows.zip` on Windows and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
 
 The build stops if the tag doesn't match `__version__`, so the app can't end up offering an "update" to the version you're already on.
 

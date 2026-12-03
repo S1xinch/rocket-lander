@@ -208,9 +208,13 @@ class App:
         workers = self.cfg.get("train_workers", 0) or None
         self.train_proc = ctx.Process(target=trainer.background,
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
-                                            self.cfg.get("train_device", "cpu")))
+                                            self.device()))
         self.train_proc.start()
         self.train_status = "Starting..."
+
+    def device(self):
+        choice = self.cfg.get("train_device", "auto")
+        return "gpu" if self.gpu_ok and choice in ("gpu", "auto") else "cpu"
 
     def stop_training(self, wait=False):
         if not self.training():
@@ -766,11 +770,11 @@ class App:
                 y += 40
 
             def flip_device():
-                cfg["train_device"] = "cpu" if cfg.get("train_device") == "gpu" or not self.gpu_ok else "gpu"
+                cfg["train_device"] = "cpu" if self.device() == "gpu" else "gpu"
                 settings.save(cfg)
 
-            btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "GPU" if cfg.get("train_device") == "gpu" else "CPU",
-                               flip_device, toggle=lambda: cfg.get("train_device") == "gpu"))
+            btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "GPU" if self.device() == "gpu" else "CPU",
+                               flip_device, toggle=lambda: self.device() == "gpu"))
             y += 80
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info:
@@ -1038,6 +1042,11 @@ def train_check(seconds):
 
 def main():
     args = sys.argv[1:]
+    if "--gpu-info" in args:
+        from .backend import diagnostics
+        with open(args[args.index("--gpu-info") + 1], "w") as f:
+            f.write(diagnostics())
+        return
     if "--train-check" in args:
         train_check(float(args[args.index("--train-check") + 1]))
         return

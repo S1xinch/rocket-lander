@@ -54,3 +54,26 @@ def test_mac_swap(tmp_path, monkeypatch, fake_frozen):
     assert fake_frozen == [["open", "-n", str(app)]]
     updater.cleanup_old()
     assert not (tmp_path / "Applications" / "RocketLander.app.old").exists()
+
+
+def test_gpu_edition_update_unzips_and_schedules_safe_swap(tmp_path, monkeypatch, fake_frozen):
+    monkeypatch.setattr(updater, "IS_MAC", False)
+    monkeypatch.setattr(updater, "GPU_EDITION", True)
+    app_dir = tmp_path / "Games" / "RocketLander-GPU"
+    app_dir.mkdir(parents=True)
+    exe = app_dir / "RocketLander-GPU.exe"
+    exe.write_text("old")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    build = tmp_path / "build" / "RocketLander-GPU"
+    (build / "_internal").mkdir(parents=True)
+    (build / "RocketLander-GPU.exe").write_bytes(os.urandom(1_200_000))
+    zpath = tmp_path / "RocketLander-GPU-windows.zip"
+    shutil.make_archive(str(zpath)[:-4], "zip", tmp_path / "build")
+    with pytest.raises(SystemExit):
+        updater.install(zpath.as_uri())
+    cmd = fake_frozen[0]
+    bat = open(cmd[2]).read()
+    assert cmd[:2] == ["cmd", "/c"]
+    assert "/MIR" not in bat and "/E" in bat                 # copies over, never deletes the user's other files
+    assert str(app_dir) in bat and "RocketLander-GPU.exe" in bat
+    assert exe.read_text() == "old"                           # nothing touched until the app has closed

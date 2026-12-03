@@ -6,11 +6,32 @@ and pick "NVIDIA GPU" in Settings (or train.py --device gpu).
 """
 from __future__ import annotations
 
+import glob
+import os
+import sys
+
 import numpy as np
+
+_dll_dirs = []
+
+
+def _setup_bundled_cuda():
+    """In the packaged GPU edition the NVIDIA libraries sit inside the app folder: tell Windows where."""
+    base = getattr(sys, "_MEIPASS", None)
+    if not base or _dll_dirs or os.name != "nt":
+        return
+    for d in glob.glob(os.path.join(base, "nvidia", "*", "bin")) + glob.glob(os.path.join(base, "nvidia", "*", "lib")):
+        try:
+            os.add_dll_directory(d)
+            _dll_dirs.append(d)
+        except OSError:
+            pass
+    os.environ["PATH"] = os.pathsep.join(_dll_dirs + [os.environ.get("PATH", "")])
 
 
 def gpu_status():
     """(available, message) for the Settings screen."""
+    _setup_bundled_cuda()
     try:
         import cupy
     except ImportError:
@@ -26,8 +47,22 @@ def gpu_status():
         return False, f"NVIDIA GPU not usable: {e}"
 
 
+def diagnostics():
+    """Text report for --gpu-info (used by the build to check the GPU edition was packaged right)."""
+    _setup_bundled_cuda()
+    lines = [f"frozen: {getattr(sys, 'frozen', False)}", f"bundled NVIDIA library folders: {len(_dll_dirs)}"]
+    try:
+        import cupy
+        lines.append(f"import cupy ok {cupy.__version__}")
+    except Exception as e:
+        lines.append(f"import cupy FAILED: {type(e).__name__}: {e}")
+    lines.append(f"gpu: {gpu_status()}")
+    return "\n".join(lines)
+
+
 def get_xp(device):
     if device == "gpu":
+        _setup_bundled_cuda()
         import cupy
         return cupy
     return np

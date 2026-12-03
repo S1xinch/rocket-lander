@@ -209,12 +209,14 @@ class App:
     def stop_training(self, wait=False):
         if not self.training():
             return
-        self.train_cmd.put("stop")
-        self.train_status = "Stopping (saving progress)..."
-        if wait:
-            self.train_proc.join(timeout=8)
-            if self.train_proc.is_alive():
-                self.train_proc.terminate()
+        if not wait:
+            self.train_cmd.put("stop")
+            self.train_status = "Stopping (saving progress)..."
+            return
+        for msg in trainer.stop_background(self.train_proc, self.train_cmd, self.train_out):
+            if msg["type"] == "stopped":
+                self.train_status = "Stopped. Progress saved."
+        self.reload_brain()
 
     def poll_training(self):
         if self.train_out is None:
@@ -977,8 +979,7 @@ def train_check(seconds):
         except queue.Empty:
             if not p.is_alive():
                 break
-    cmd.put("stop")
-    p.join(timeout=20)
+    trainer.stop_background(p, cmd, out)
     ok = steps > 0 and os.path.exists(os.path.join(brain, "policy.npz"))
     print(f"train check: {steps} steps, saved={ok}")
     if not ok:

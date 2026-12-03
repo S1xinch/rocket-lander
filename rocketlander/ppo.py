@@ -12,6 +12,8 @@ import json
 
 import numpy as np
 
+GAMMA = 0.995
+
 
 class MLP:
     """Fully connected network with tanh hidden layers and a linear output."""
@@ -170,7 +172,7 @@ class Agent:
         return [p.astype(np.float32) for p in self.actor.params]
 
 
-def gae(rewards, values, dones, last_values, gamma=0.995, lam=0.95):
+def gae(rewards, values, dones, last_values, gamma=GAMMA, lam=0.95):
     """rewards/values/dones shaped (T, N). dones[t] means the episode ended after step t."""
     T = len(rewards)
     adv = np.zeros_like(rewards)

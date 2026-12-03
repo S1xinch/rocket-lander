@@ -27,7 +27,10 @@ def main():
     if args.reset:
         reset_brain(args.brain)
     tr = Trainer(args.brain, n_workers=args.workers)
-    tr.start_workers()
+    try:
+        tr.start_workers()
+    except RuntimeError as e:
+        raise SystemExit(str(e))
     print(f"Brain: {os.path.abspath(args.brain)}  workers: {tr.n_workers}")
     t0 = time.time()
     try:

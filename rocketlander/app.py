@@ -524,8 +524,10 @@ class App:
             except urllib.error.HTTPError as e:
                 self.update_status = ("No releases published yet." if e.code == 404
                                       else f"Couldn't check for updates (HTTP {e.code}).")
-            except Exception as e:  # network down, rate limited...
-                self.update_status = f"Couldn't check for updates ({type(e).__name__})."
+            except urllib.error.URLError as e:  # no internet, blocked, certificate problem...
+                self.update_status = f"Couldn't reach GitHub to check for updates: {e.reason}"
+            except Exception as e:
+                self.update_status = f"Couldn't check for updates ({type(e).__name__}: {e})"
 
         threading.Thread(target=work, daemon=True).start()
 

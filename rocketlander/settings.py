@@ -12,6 +12,7 @@ DEFAULTS = {
     "trails": True,
     "show_rays": False,
     "train_workers": 0,          # 0 = automatic (CPU cores minus one)
+    "train_device": "cpu",       # "cpu" or "gpu" (NVIDIA, needs CuPy)
 }
 
 

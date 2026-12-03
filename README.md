@@ -39,9 +39,11 @@ Every step it gets 48 numbers:
 
 It controls two things: how hard the engine pushes and which way the engine points.
 
-It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down gently with both legs on the pad. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little.
+It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little.
 
 Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
+
+Once it can land (level 2), training also teaches smooth flying with a technique called CAPS: small penalties when the controls jump from one moment to the next, or when two nearly identical situations get very different controls. It eases in so it doesn't get in the way of learning to land in the first place.
 
 Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. Level layouts come from a pool that keeps refreshing, so the slow part (working out each layout's route map) gets reused across many attempts with different start positions. Training uses one process per CPU core (minus one), and the processes fly the next batch while the brain learns from the last one. That way the exe doesn't need PyTorch and stays around 37 MB.
 
@@ -55,6 +57,17 @@ Training uses PPO with a curriculum. It has to land 70% of the time on a level b
 | 6 Through the Gap | a barrier across the whole level with one hole |
 | 7 Moving Pad | the pad slides back and forth |
 | 8 Everything | all of it mixed together |
+
+## Training on an NVIDIA GPU (experimental)
+
+From source, with an NVIDIA card and recent drivers:
+
+```
+pip install -r requirements.txt cupy-cuda12x
+python main.py
+```
+
+Then set **Settings > Train on** to **GPU** (or run `python train.py --device gpu`). It flies 1,024 rockets at once in short bursts. If CuPy or the card isn't usable it says why and trains on the CPU instead. The downloadable exe doesn't include GPU support yet.
 
 ## Running from source
 
@@ -95,4 +108,5 @@ rocketlander/updater.py  release check and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
 rocketlander/trainer.py  worker processes, curriculum, saving
 rocketlander/policy.py   runs a saved brain
+rocketlander/backend.py  CPU (numpy) or NVIDIA GPU (CuPy)
 ```

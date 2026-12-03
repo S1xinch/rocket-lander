@@ -57,6 +57,20 @@ def _gap(rng, lv):
     return gy
 
 
+def respawn(lv: Level, n: int, rng: np.random.Generator):
+    """New start position and speed on an existing layout, clear of its blocks."""
+    for _ in range(20):
+        if n == 1:
+            _spawn(rng, lv, (lv.pad_x - 3, lv.pad_x + 3), (14.0, 20.0))
+            lv.spawn = (float(np.clip(lv.spawn[0], 2.5, W - 2.5)), lv.spawn[1])
+        else:
+            _spawn(rng, lv)
+        sx, sy = lv.spawn
+        if not any(x0 - 2.0 < sx < x1 + 2.0 and y0 - 4.0 < sy < y1 + 4.0 for x0, y0, x1, y1 in lv.obstacles):
+            return lv
+    return lv
+
+
 def make_level(n: int, rng: np.random.Generator) -> Level:
     lv = Level(name=LEVEL_NAMES.get(n, "?"))
     if n == 1:

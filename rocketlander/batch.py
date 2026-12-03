@@ -55,16 +55,15 @@ class BatchSim:
         lv = self.levels[i]
         r = self.routes[i]
         solids = np.vstack([np.array(lv.obstacles, dtype=float).reshape(-1, 4), [lv.pad_rect()]])
-        before = r.dist
         r.build(lv, solids)
-        if r.dist is not before:
-            self.dist[i], self.dir[i] = r.dist, r.dir
+        self.dist[i], self.dir[i] = r.dist, r.dir   # always copy: a route map can be shared between rockets
 
-    def set_level(self, i, lv: Level):
-        """Put a fresh rocket in env i on level lv."""
+    def set_level(self, i, lv: Level, route: RouteMap | None = None):
+        """Put a fresh rocket in env i on level lv. Pass the layout's route map to reuse it."""
         if len(lv.obstacles) > K_MAX:
             raise ValueError(f"at most {K_MAX} blocks per level")
         self.levels[i] = lv
+        self.routes[i] = route if route is not None else RouteMap()
         self.x[i], self.y[i] = lv.spawn
         self.vx[i], self.vy[i] = lv.spawn_v
         self.a[i], self.w[i] = lv.spawn_angle, 0.0

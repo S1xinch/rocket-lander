@@ -43,7 +43,7 @@ It gets rewarded for getting closer to the pad along the route, for slowing down
 
 Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
 
-Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. That way the exe doesn't need PyTorch and stays around 37 MB.
+Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. Level layouts come from a pool that keeps refreshing, so the slow part (working out each layout's route map) gets reused across many attempts with different start positions. Training uses one process per CPU core (minus one), and the processes fly the next batch while the brain learns from the last one. That way the exe doesn't need PyTorch and stays around 37 MB.
 
 | Level | What changes |
 |---|---|

@@ -33,3 +33,23 @@ def test_incompatible_brain_is_moved_aside(tmp_path):
     assert check_brain(str(brain)) is False
     assert not (brain / "policy.npz").exists()
     assert any(p.name.startswith("brain-old-") for p in tmp_path.iterdir())
+
+
+def test_pooled_layouts_give_each_rocket_the_right_route_map():
+    from rocketlander.ppo import Agent
+    from rocketlander.sim import OBS_DIM, RouteMap
+    from rocketlander.trainer import EnvSet
+    envs = EnvSet(48, seed=5)
+    envs.max_level = 8
+    agent = Agent(OBS_DIM, 2, seed=1)
+    for _ in range(3):
+        envs.rollout(agent, 64)
+    sim = envs.sim
+    assert sum(len(p) for p in envs.pool.values()) > 0
+    for i in range(sim.n):
+        lv = sim.levels[i]
+        fresh = RouteMap()
+        fresh.build(lv, np.vstack([np.array(lv.obstacles, dtype=float).reshape(-1, 4), [lv.pad_rect()]]))
+        np.testing.assert_array_equal(sim.dist[i], fresh.dist)
+        sx, sy = lv.spawn
+        assert not any(x0 < sx < x1 and y0 < sy < y1 for x0, y0, x1, y1 in lv.obstacles)

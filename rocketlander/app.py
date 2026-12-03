@@ -1238,10 +1238,11 @@ def main():
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         app = App(selftest=True)
         out = args[args.index("--selftest") + 1] if len(args) > args.index("--selftest") + 1 else None
-        for screen in ("watch", "replay", "sandbox", "brain", "creatures", "creatures_evolve", "settings"):
+        for screen in ("watch", "replay", "sandbox", "brain", "creatures", "creatures_evolve", "creatures_gallery",
+                       "settings"):
             app.goto(screen.split("_")[0])
-            if screen == "creatures_evolve":
-                app.creatures.set_mode("evolve")
+            if screen.startswith("creatures_"):
+                app.creatures.set_mode(screen.split("_")[1])
             for _ in range(120):
                 app.frame([])
             if out:

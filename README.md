@@ -4,7 +4,7 @@ A little 2D rocket that learns to land on a pad by itself. You train it on your 
 
 I got the idea from pre_alpha_'s "AI Rocket Tries 5,000 Landings" videos and wanted my own version I could mess with.
 
-There's also a **Creatures** tab: build a creature out of joints, bones and muscles, and it evolves a brain that makes it run, jump, climb or get over obstacles.
+There's also a **Creatures** tab: build a creature out of joints, bones and muscles, and it evolves a brain that makes it run, jump, climb, get over obstacles, fly or swim, on Earth, the Moon, Mars or a heavy world.
 
 ## Download
 
@@ -42,19 +42,21 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
 ## Creatures
 
-**Build** is the editor. Pick a tool: **Joint** adds a point, **Bone** joins two joints with a part that keeps its length, **Muscle** joins them with a part the brain can stretch or shorten by up to 35%. With Bone or Muscle you can click empty space to add a joint on the end, so you can draw a leg in a few clicks. Right-click deletes. Walker, Crawler, Worm and Hopper are there to start from. A triangle of bones is rigid; two bones meeting at a joint swing freely unless a muscle holds them.
+**Build** is the editor. Pick a tool: **Joint** adds a point, **Bone** joins two joints with a part that keeps its length, **Muscle** joins them with a part the brain can stretch or shorten by up to 35%, and **Wing** is a bone the air pushes on when it moves sideways, so a creature that flaps the right way gets lift. With Bone or Muscle you can click empty space to add a joint on the end, so you can draw a leg in a few clicks. Right-click deletes. Walker, Crawler, Worm, Hopper and Bird are there to start from. A triangle of bones is rigid; two bones meeting at a joint swing freely unless a muscle holds them.
 
 **Evolve** runs the learning. It's a genetic algorithm rather than the rocket's PPO:
 
 1. A population (200 by default) of the same creature gets random brains. Each brain is a small network: it senses every joint's position and speed, which joints touch the ground, how stretched each muscle is and a clock, and outputs one number per muscle.
-2. They all try the task. The scores are distance for Run and Obstacles, how high the lowest joint gets for Jump, and height reached for Climb.
+2. They all try the task. The scores are distance for Run, Obstacles and Swim, how high the lowest joint gets for Jump, height reached for Climb, and for Fly the average height of the lowest joint over the whole run (plus a little for moving right while in the air).
 3. The best 5% go through unchanged. The rest of the next generation are children of good parents (picked by small tournaments from the top half), mixing their genes and with a few random mutations.
 
 You watch the top 10 of the latest generation replay their attempt, with the best one drawn in full. The chart shows the best and average score per generation. The best score never goes down, because the best creatures are always kept.
 
-Each task keeps its own progress. The **Brain** row picks the creature's brain size, from no hidden layer up to 2 x 32 (1 x 12 by default). Changing the body or the brain size starts that task's evolution over, since it needs a new brain. On the GPU edition, evolution runs on the graphics card too, so you can turn the population up to a few thousand.
+Each task keeps its own progress, separately for every world and body setting. The **World** row picks gravity: Moon 1.62, Mars 3.71, Earth 9.81 or Heavy 15 m/s². **Body shape** set to Evolves lets every joint move up to 40 cm as part of each creature's genes, so bone lengths and joint positions evolve along with the brain. The **Brain** row picks the creature's brain size, from no hidden layer up to 2 x 32 (1 x 12 by default). Changing the body or the brain size starts that task's evolution over, since it needs a new brain. On the GPU edition, evolution runs on the graphics card too, so you can turn the population up to a few thousand.
 
-The physics is simple on purpose: joints are 1 kg points, bones and muscles are springs, and the ground stops joints and grips them with friction. Everything runs 8 physics steps per brain decision, 60 decisions a second.
+**Save best to gallery** keeps the best creature so far. **Gallery** lists everything you've saved; click one to replay it in the world and task it evolved for.
+
+The physics is simple on purpose: joints are 1 kg points, bones and muscles are springs, and the ground stops joints and grips them with friction. Air and water push back on a link moving sideways through them, with a force that grows with the square of its speed: in air only wings feel it, in water every link does (wings twice as much), and buoyancy cancels 95% of gravity under water. Everything runs 8 physics steps per brain decision, 60 decisions a second.
 
 ## How the rocket sees things
 

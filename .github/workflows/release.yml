@@ -33,6 +33,7 @@ jobs:
           if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
 
       - name: Self test
+        timeout-minutes: 5
         run: |
           python main.py --selftest
           python main.py --train-check 40
@@ -79,6 +80,7 @@ jobs:
           if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
 
       - name: Self test
+        timeout-minutes: 5
         run: |
           python main.py --selftest
           python main.py --train-check 40

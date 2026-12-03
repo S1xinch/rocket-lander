@@ -268,6 +268,23 @@ def reset_brain(brain_dir):
 
 
 # ---------------------------------------------------------------- app background process
+def stop_background(proc, cmd_q, out_q, timeout=20):
+    """Ask the trainer to stop and keep reading its messages until it has, so it can flush them and exit."""
+    cmd_q.put("stop")
+    msgs, deadline = [], time.time() + timeout
+    while proc.is_alive() and time.time() < deadline:
+        try:
+            msgs.append(out_q.get(timeout=0.5))
+        except Exception:
+            pass
+        if msgs and msgs[-1].get("type") == "stopped":
+            break
+    proc.join(timeout=5)
+    if proc.is_alive():
+        proc.terminate()
+    return msgs
+
+
 def background(brain_dir, cmd_q, out_q, n_workers):
     """Runs in its own process while the app shows live progress."""
     msgs = []

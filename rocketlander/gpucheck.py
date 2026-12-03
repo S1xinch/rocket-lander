@@ -13,12 +13,14 @@ from .levels import LEVEL_NAMES, make_level
 from .sim import G, MAX_THRUST, Level, Rocket
 
 
-def run(log=print):
+def run(log=lambda m: print(m, flush=True)):
+    log("Looking for an NVIDIA GPU...")
     ok, msg = gpu_status()
     log(msg)
     if not ok:
         return False
     xp = get_xp("gpu")
+    log("Setting up 34 rockets on the GPU (the first run compiles GPU code, which can take a minute or two)...")
     rng = np.random.default_rng(0)
     levels = [make_level(n, rng) for n in LEVEL_NAMES for _ in range(4)]
     n_random = len(levels)
@@ -32,7 +34,9 @@ def run(log=print):
     worst_obs = worst_rew = 0.0
     mismatched_endings = 0
     endings = set()
-    for _ in range(600):
+    for step in range(600):
+        if step % 100 == 0:
+            log(f"  step {step} of up to 600...")
         gpu_obs = to_host(sim.observe())
         cpu_obs = np.stack([r.observe() for r in singles])
         worst_obs = max(worst_obs, float(np.abs(gpu_obs - cpu_obs)[~done].max(initial=0)))

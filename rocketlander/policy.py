@@ -21,10 +21,11 @@ class NumpyPolicy:
         return self
 
     @classmethod
-    def untrained(cls, seed=0):
-        from .ppo import Agent
+    def untrained(cls, seed=0, hidden=None):
+        from .ppo import DEFAULT_HIDDEN, Agent
         from .sim import OBS_DIM
-        return cls.from_weights(Agent(OBS_DIM, 2, seed=seed).actor_weights(), {"untrained": True})
+        return cls.from_weights(Agent(OBS_DIM, 2, hidden or DEFAULT_HIDDEN, seed=seed).actor_weights(),
+                                {"untrained": True})
 
     def act(self, obs):
         x = np.asarray(obs, dtype=np.float32)

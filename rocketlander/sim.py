@@ -34,6 +34,25 @@ MARGIN_X, MARGIN_Y = 0.8, 1.2
 
 SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
 SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, level and without drifting
+FUEL_BONUS = 30.0          # extra landing reward for fuel left over, on levels with a fuel limit
+WORLDS = {"Moon": 1.6, "Mars": 3.7, "Earth": G, "Heavy": 15.0}
+
+
+def wind_at(lv, t, xp=np):
+    """Wind (m/s^2) and how fast it's changing at time t. Base wind, a slow swing, and gusts made of two
+    faster waves (deterministic, so a replay of the same level blows the same way)."""
+    k = 2 * np.pi / lv.wind_period
+    a1, a2 = 2.3 * t + 3 * lv.wind_phase, 5.9 * t + 5 * lv.wind_phase
+    w = (lv.wind + lv.wind_amp * xp.sin(k * t + lv.wind_phase)
+         + lv.gust * (0.6 * xp.sin(a1) + 0.4 * xp.sin(a2)))
+    dw = lv.wind_amp * k * xp.cos(k * t + lv.wind_phase) + lv.gust * (1.38 * xp.cos(a1) + 2.36 * xp.cos(a2))
+    return w, dw
+
+
+def bob_at(lv, t, xp=np):
+    """Sea barge: how far the pad has bobbed up and its vertical speed at time t."""
+    k = 2 * np.pi / lv.bob_period
+    return lv.bob_amp * xp.sin(k * t + lv.bob_phase), lv.bob_amp * k * xp.cos(k * t + lv.bob_phase)
 
 
 def softness(vy, vx_rel, angle):
@@ -41,7 +60,7 @@ def softness(vy, vx_rel, angle):
     return (0.6 * (1 - abs(vy) / SAFE_VY) + 0.2 * (1 - abs(vx_rel) / SAFE_VX)
             + 0.2 * (1 - abs(angle) / SAFE_ANGLE))
 
-OBS_DIM = 8 + 5 + 3 + N_RAYS + 4 * K_OBS
+OBS_DIM = 8 + 5 + 3 + 4 + N_RAYS + 4 * K_OBS
 
 BOUNDS = np.array([[-5, -5, 0, H + 5], [W, -5, W + 5, H + 5],
                    [-5, -5, W + 5, 0], [-5, H, W + 5, H + 5]], dtype=float)
@@ -56,15 +75,25 @@ class Level:
     pad_vx: float = 0.0          # pad horizontal speed (bounces between pad_range)
     pad_range: tuple = (2.0, 18.0)
     obstacles: list = field(default_factory=list)
-    wind: float = 0.0            # horizontal acceleration m/s^2
+    wind: float = 0.0            # horizontal acceleration m/s^2 (the average, see wind_at)
+    wind_amp: float = 0.0        # how far the wind swings either side of that
+    wind_period: float = 8.0     # seconds for one full swing
+    wind_phase: float = 0.0
+    gust: float = 0.0            # strength of gusts on top
+    gravity: float = G
+    fuel: float = 0.0            # throttle-seconds in the tank; 0 means no limit
+    bob_amp: float = 0.0         # sea barge: how far the pad bobs up and down
+    bob_period: float = 4.0
+    bob_phase: float = 0.0
+    pad_dy: float = 0.0          # current bob (set while flying)
     spawn: tuple = (10.0, 26.0)
     spawn_v: tuple = (0.0, 0.0)
     spawn_angle: float = 0.0
     name: str = ""
 
     def pad_rect(self):
-        return (self.pad_x - self.pad_w / 2, self.pad_top - PAD_THICK,
-                self.pad_x + self.pad_w / 2, self.pad_top)
+        top = self.pad_top + self.pad_dy
+        return (self.pad_x - self.pad_w / 2, top - PAD_THICK, self.pad_x + self.pad_w / 2, top)
 
 
 class RouteMap:
@@ -209,6 +238,7 @@ class Rocket:
         self.done = False
         self.result = None     # "landed", "crashed", "timeout"
         self.fuel_used = 0.0
+        lv.pad_dy = float(bob_at(lv, 0.0)[0])
         self.refresh_level()
         self.phi = self.potential()
 
@@ -232,13 +262,16 @@ class Rocket:
             return 0.0
         thr = float(np.clip((action[0] + 1) / 2, 0, 1))
         gim = float(np.clip(action[1], -1, 1)) * MAX_GIMBAL
-        self.throttle, self.gimbal = thr, gim
         lv = self.level
+        if lv.fuel:
+            thr = min(thr, max(lv.fuel - self.fuel_used, 0.0) / DT)
+        self.throttle, self.gimbal = thr, gim
+        wind = float(wind_at(lv, self.steps * DT)[0])
         h = DT / SUBSTEPS
         for _ in range(SUBSTEPS):
             T = thr * MAX_THRUST
-            ax = -T * math.sin(self.a + gim) + lv.wind
-            ay = T * math.cos(self.a + gim) - G
+            ax = -T * math.sin(self.a + gim) + wind
+            ay = T * math.cos(self.a + gim) - lv.gravity
             alpha = -thr * math.sin(gim) / math.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - ANG_DAMP * self.w
             self.vx += ax * h
             self.vy += ay * h
@@ -259,12 +292,19 @@ class Rocket:
             self.solids[-1] = self.pad[0]
             self.all_rects[-1] = self.pad[0]
             self.route.build(lv, self.solids)
+        if lv.bob_amp:
+            lv.pad_dy = float(bob_at(lv, (self.steps + 1) * DT)[0])
+            self.pad[0] = lv.pad_rect()
+            self.solids[-1] = self.pad[0]
+            self.all_rects[-1] = self.pad[0]
         self.steps += 1
         reward = -0.05 * thr - 0.03
         self._check_contacts()
         if self.done:
             if self.result == "landed":
                 reward += 100.0 + 20.0 * (1 - abs(self.x - lv.pad_x) / (lv.pad_w / 2)) + self.soft_bonus
+                if lv.fuel:
+                    reward += FUEL_BONUS * max(lv.fuel - self.fuel_used, 0.0) / lv.fuel
             else:
                 reward -= 80.0
             return reward
@@ -279,10 +319,13 @@ class Rocket:
     def potential(self):
         d, _, _ = self.route.query(self.x, self.y)
         near = math.exp(-d / 4.0)
-        vrel = math.hypot(self.vx - self.level.pad_vx, self.vy)
+        vrel = math.hypot(self.vx - self.level.pad_vx, self.vy - self.pad_vy())
         danger = max(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * abs(self.a) - 0.5 * abs(self.w)
                 - 3.0 * danger)
+
+    def pad_vy(self):
+        return float(bob_at(self.level, self.steps * DT)[1]) if self.level.bob_amp else 0.0
 
     def clearance(self):
         """Distance from the rocket's centre to the nearest block or side wall (not the pad or floor)."""
@@ -312,13 +355,14 @@ class Rocket:
         px0, _, px1, _ = lv.pad_rect()
         legs_on = (legs[:, 0] >= px0).all() and (legs[:, 0] <= px1).all()
         only_legs = not pad_hit[:5].any()
-        soft = (abs(self.vx - lv.pad_vx) < SAFE_VX and self.vy > -SAFE_VY and
+        vy = self.vy - self.pad_vy()
+        soft = (abs(self.vx - lv.pad_vx) < SAFE_VX and vy > -SAFE_VY and
                 abs(self.a) < SAFE_ANGLE and abs(self.w) < SAFE_SPIN)
         self.done = True
         self.result = "landed" if (legs_on and only_legs and soft) else "crashed"
         if self.result == "landed":
-            self.soft_bonus = SOFT_BONUS * softness(self.vy, self.vx - lv.pad_vx, self.a)
-            self.y = lv.pad_top + LAND_HEIGHT
+            self.soft_bonus = SOFT_BONUS * softness(vy, self.vx - lv.pad_vx, self.a)
+            self.y = lv.pad_top + lv.pad_dy + LAND_HEIGHT
             self.vx = self.vy = self.w = 0.0
             self.a = 0.0
 
@@ -327,11 +371,14 @@ class Rocket:
         lv = self.level
         d, gx, gy = self.route.query(self.x, self.y)
         rays = ray_distances(self.x, self.y, self.all_rects) / RAY_MAX
+        wind, dwind = wind_at(lv, self.steps * DT)
+        fuel = max(lv.fuel - self.fuel_used, 0.0) / lv.fuel if lv.fuel else 1.0
         o = [self.vx / 10, self.vy / 10, math.sin(self.a), math.cos(self.a), self.w / 3,
-             self.x / W * 2 - 1, self.y / H * 2 - 1, lv.wind / 3,
-             (lv.pad_x - self.x) / 10, (lv.pad_top + LAND_HEIGHT - self.y) / 10,
+             self.x / W * 2 - 1, self.y / H * 2 - 1, wind / 3,
+             (lv.pad_x - self.x) / 10, (lv.pad_top + lv.pad_dy + LAND_HEIGHT - self.y) / 10,
              lv.pad_vx / 3, lv.pad_w / 4, (self.vx - lv.pad_vx) / 10,
-             gx, gy, min(d, 60) / 30]
+             gx, gy, min(d, 60) / 30,
+             dwind / 3, lv.gravity / 10, fuel, self.pad_vy()]
         o.extend(rays.tolist())
         feats = np.zeros((K_OBS, 4))
         if len(self.obs_rects):

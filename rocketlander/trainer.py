@@ -16,13 +16,13 @@ import time
 import numpy as np
 
 from .levels import LEVEL_NAMES, make_level, respawn
-from .ppo import GAMMA, Agent, gae
+from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .sim import OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
-PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6}
+PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6}
 PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
@@ -114,9 +114,9 @@ class EnvSet:
                 "has_next": flat(1.0 - done_buf)}, episodes
 
 
-def _worker(conn, n_envs, seed):
+def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
     envs = EnvSet(n_envs, seed)
-    agent = Agent(OBS_DIM, 2, seed=seed)
+    agent = Agent(OBS_DIM, 2, hidden, seed=seed)
     while True:
         msg = conn.recv()
         if msg is None:
@@ -152,12 +152,12 @@ class Trainer:
         # split one fixed-size learning round across the processes instead of growing it with them
         self.envs_per_worker = envs_per_worker or max(2, -(-BATCH_TARGET // (n_workers * ROLLOUT_STEPS)))
         self.seed = seed if seed is not None else int(time.time()) % 100000
-        self.agent = Agent(OBS_DIM, 2, seed=self.seed, xp=self.xp)
+        check_brain(brain_dir)
+        self.agent = Agent(OBS_DIM, 2, brain_shape(brain_dir), seed=self.seed, xp=self.xp)
         self.update_kw = dict(GPU_UPDATE) if device == "gpu" else {}
         self.progress = {"timesteps": 0, "episodes": 0, "landings": 0, "level": 1,
                          "updates": 0, "hist": {}, "next_ckpt": 0}
         self.lock = None
-        check_brain(brain_dir)
         self.load()
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=PASS_WINDOW))
         for k, v in self.progress["hist"].items():
@@ -183,11 +183,12 @@ class Trainer:
         os.replace(tmp, os.path.join(self.brain, "state.npz"))
         with open(os.path.join(self.brain, "progress.json"), "w") as f:
             json.dump(self.progress, f)
+        save_shape(self.brain, self.agent.hidden)
         self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta())
 
     def meta(self):
         p = self.progress
-        return {"obs_dim": OBS_DIM, "timesteps": p["timesteps"], "episodes": p["episodes"], "landings": p["landings"],
+        return {"obs_dim": OBS_DIM, "hidden": list(self.agent.hidden), "timesteps": p["timesteps"], "episodes": p["episodes"], "landings": p["landings"],
                 "level": p["level"], "updates": p["updates"], "rates": self.rates()}
 
     def rates(self):
@@ -207,7 +208,8 @@ class Trainer:
         ctx = mp.get_context("spawn")
         for i in range(self.n_workers):
             a, b = ctx.Pipe()
-            p = ctx.Process(target=_worker, args=(b, self.envs_per_worker, self.seed * 100 + i), daemon=True)
+            p = ctx.Process(target=_worker, args=(b, self.envs_per_worker, self.seed * 100 + i, self.agent.hidden),
+                            daemon=True)
             p.start()
             self.workers.append((p, a))
 
@@ -311,6 +313,50 @@ def check_brain(brain_dir):
         os.replace(brain_dir, old)
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
     return ok
+
+
+def brain_shape(brain_dir):
+    """Hidden layer sizes of this brain (chosen in the Brain tab)."""
+    try:
+        with open(os.path.join(brain_dir, "shape.json")) as f:
+            hidden = tuple(int(n) for n in json.load(f)["hidden"])
+        if 1 <= len(hidden) <= 4 and all(8 <= n <= 1024 for n in hidden):
+            return hidden
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return DEFAULT_HIDDEN
+
+
+def save_shape(brain_dir, hidden):
+    with open(os.path.join(brain_dir, "shape.json"), "w") as f:
+        json.dump({"hidden": list(hidden)}, f)
+
+
+def resize_brain(brain_dir, hidden):
+    """Change the brain's hidden layers. Growing keeps what it has learned (see ppo.grow_mlp);
+    shrinking starts a fresh brain. Returns "same", "grown" or "reset". Training must be stopped."""
+    hidden, old = tuple(hidden), brain_shape(brain_dir)
+    if hidden == old:
+        return "same"
+    state = os.path.join(brain_dir, "state.npz")
+    if not (os.path.exists(state) and can_grow(old, hidden)):
+        reset_brain(brain_dir)
+        save_shape(brain_dir, hidden)
+        return "reset"
+    with np.load(state) as d:
+        params = [d[f"p{i}"] for i in range(4 * (len(old) + 1) + 1)]
+    n = 2 * (len(old) + 1)
+    rng = np.random.default_rng()
+    agent = Agent(OBS_DIM, 2, hidden)
+    new = grow_mlp(params[:n], old, hidden, rng) + grow_mlp(params[n:2 * n], old, hidden, rng) + [params[-1]]
+    for p, q in zip(agent.all_params(), new):
+        p[...] = q
+    st = agent.state()          # fresh optimiser memory: the old one doesn't fit the new shapes
+    np.savez(state, **st)
+    save_shape(brain_dir, hidden)
+    tr = Trainer(brain_dir, n_workers=1, log=lambda *_: None)
+    tr.save()                   # re-export policy.npz so Watch and the Brain tab use the new shape
+    return "grown"
 
 
 def reset_brain(brain_dir):

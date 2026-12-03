@@ -9,7 +9,8 @@ from .sim import K_OBS, N_RAYS
 INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "Spin",
                 "Position across", "Height", "Wind",
                 "Pad: distance across", "Pad: distance down", "Pad speed", "Pad width",
-                "Speed compared to pad", "Route arrow across", "Route arrow up/down", "Route distance"]
+                "Speed compared to pad", "Route arrow across", "Route arrow up/down", "Route distance",
+                "Wind changing", "Gravity", "Fuel left", "Pad speed up/down"]
                + [f"Distance sensor {int(i * 360 / N_RAYS)}°" for i in range(N_RAYS)]
                + [f"Block {k + 1}: {f}" for k in range(K_OBS)
                   for f in ("distance across", "distance up/down", "width", "height")])

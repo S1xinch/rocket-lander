@@ -74,10 +74,42 @@ class Adam:
             p -= self.lr * mh / (self.xp.sqrt(vh) + self.eps)
 
 
+DEFAULT_HIDDEN = (128, 128)
+GROW_SCALE = 0.2      # a new layer starts as tanh(0.2 x) / 0.2, which is within 1.3% of passing x straight through
+
+
+def grow_mlp(params, old_hidden, new_hidden, rng):
+    """Make a bigger network that computes (nearly) the same thing. Wider layers get new neurons whose
+    outgoing weights are zero, so nothing changes; extra layers go in just before the output and start
+    out passing signals straight through. Needs at least as many layers, each at least as wide."""
+    p = [np.array(x) for x in params]
+    for i, (old, new) in enumerate(zip(old_hidden, new_hidden)):
+        if new > old:
+            w, b, w_out = p[2 * i], p[2 * i + 1], p[2 * i + 2]
+            extra = rng.normal(0, np.sqrt(2.0 / w.shape[0]), (w.shape[0], new - old)).astype(np.float32)
+            p[2 * i] = np.hstack([w, extra])
+            p[2 * i + 1] = np.concatenate([b, np.zeros(new - old, np.float32)])
+            p[2 * i + 2] = np.vstack([w_out, np.zeros((new - old, w_out.shape[1]), np.float32)])
+    for new in new_hidden[len(old_hidden):]:
+        prev = p[-2].shape[0]
+        w = np.zeros((prev, new), np.float32)
+        w[:, :prev] = GROW_SCALE * np.eye(prev, dtype=np.float32)
+        w[:, prev:] = rng.normal(0, np.sqrt(2.0 / prev), (prev, new - prev))
+        w_out = np.vstack([p[-2] / GROW_SCALE, np.zeros((new - prev, p[-2].shape[1]), np.float32)])
+        p[-2:-1] = [w, np.zeros(new, np.float32), w_out]
+    return p
+
+
+def can_grow(old_hidden, new_hidden):
+    return (len(new_hidden) >= len(old_hidden) and all(n >= o for o, n in zip(old_hidden, new_hidden))
+            and all(new_hidden[i] >= new_hidden[i - 1] for i in range(len(old_hidden), len(new_hidden))))
+
+
 class Agent:
-    def __init__(self, obs_dim, act_dim, hidden=(128, 128), seed=0, lr=3e-4, xp=np):
+    def __init__(self, obs_dim, act_dim, hidden=DEFAULT_HIDDEN, seed=0, lr=3e-4, xp=np):
         rng = np.random.default_rng(seed)
         self.xp = xp
+        self.hidden = tuple(hidden)
         self.actor = MLP([obs_dim, *hidden, act_dim], rng, out_scale=0.01, xp=xp)
         self.critic = MLP([obs_dim, *hidden, 1], rng, out_scale=1.0, xp=xp)
         self.log_std = xp.full(act_dim, -0.5, dtype=np.float32)

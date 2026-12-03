@@ -30,7 +30,8 @@ FRICTION = 1.0
 AIR_DRAG = 0.05
 MIN_LEN = 0.25               # shortest bone or muscle, metres
 MAX_JOINTS = 24
-HIDDEN = 12
+HIDDEN = (12,)
+BRAINS = [(), (8,), (12,), (16,), (24,), (32,), (16, 16), (24, 24), (32, 32)]   # choices in the Evolve panel
 CLOCK_HZ = 1.0
 
 
@@ -184,7 +185,7 @@ TASKS = {
 # ---------------------------------------------------------------- brains
 def layer_sizes(body, hidden=HIDDEN):
     n_in = 5 * len(body.joints) + len(body.muscles) + 5
-    return [n_in, hidden, len(body.muscles)] if hidden else [n_in, len(body.muscles)]
+    return [n_in, *hidden, len(body.muscles)]
 
 
 def n_genes(sizes):
@@ -365,7 +366,7 @@ class Evolution:
     TOP = 10                    # how many of each generation are kept for watching
 
     def __init__(self, body, task, pop=200, hidden=HIDDEN, seed=None):
-        self.body, self.task, self.hidden = body, task, hidden
+        self.body, self.task, self.hidden = body, task, tuple(hidden)
         self.sizes = layer_sizes(body, hidden)
         self.rng = np.random.default_rng(seed)
         self.genomes = random_genomes(pop, self.sizes, self.rng)
@@ -430,12 +431,13 @@ class Evolution:
         os.replace(path + ".tmp.npz", path)
 
     @classmethod
-    def load(cls, path, body, task, pop):
+    def load(cls, path, body, task, pop, hidden=HIDDEN):
         d = np.load(path)
         if json.loads(str(d["body"])) != body.to_dict() or str(d["task"]) != task.key:
             raise ValueError("saved evolution is for a different body or task")
-        sizes = [int(s) for s in d["sizes"]]
-        e = cls(body, task, pop, hidden=sizes[1] if len(sizes) == 3 else 0)
+        if [int(s) for s in d["sizes"]] != layer_sizes(body, hidden):
+            raise ValueError("saved evolution has a different brain size")
+        e = cls(body, task, pop, hidden=hidden)
         e.genomes, e.gen = d["genomes"].astype(np.float32), int(d["gen"])
         e.history = [tuple(map(float, r)) for r in d["history"]]
         e.best_fit, e.best_genome = float(d["best_fit"]), d["best_genome"].astype(np.float32)

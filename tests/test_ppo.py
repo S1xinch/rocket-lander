@@ -42,3 +42,25 @@ def test_hand_written_gradients_match_numeric():
         idx = tuple(rng.integers(0, s) for s in p.shape)
         num = numeric_check(agent, obs, act, old_logp, adv, ret, p, idx)
         assert abs(num - grads[k][idx]) < 1e-5 + 1e-3 * abs(num), (k, num, grads[k][idx])
+
+
+def test_growing_the_brain_keeps_what_it_does(tmp_path):
+    from rocketlander import trainer
+    from rocketlander.policy import NumpyPolicy
+    from rocketlander.sim import OBS_DIM
+    tr = trainer.Trainer(str(tmp_path), n_workers=1, log=lambda *_: None)
+    for p in tr.agent.actor.params:          # a brain that does something, not the near-zero start
+        p += np.random.default_rng(0).normal(0, 0.3, p.shape).astype(np.float32)
+    tr.save()
+    obs = np.random.default_rng(1).normal(0, 1, (200, OBS_DIM)).astype(np.float32)
+    before = NumpyPolicy(str(tmp_path / "policy.npz")).act(obs)
+    assert trainer.resize_brain(str(tmp_path), (192, 192)) == "grown"      # wider: exact
+    np.testing.assert_allclose(NumpyPolicy(str(tmp_path / "policy.npz")).act(obs), before, atol=1e-5)
+    assert trainer.resize_brain(str(tmp_path), (192, 192, 192)) == "grown"  # deeper: nearly exact
+    after = NumpyPolicy(str(tmp_path / "policy.npz"))
+    assert [w.shape[1] for w, _ in after.weights] == [192, 192, 192, 2]
+    assert np.abs(after.act(obs) - before).max() < 0.05
+    tr2 = trainer.Trainer(str(tmp_path), n_workers=1, log=lambda *_: None)   # loads and trains at the new size
+    assert tr2.agent.hidden == (192, 192, 192)
+    assert trainer.resize_brain(str(tmp_path), (64,)) == "reset"
+    assert trainer.brain_shape(str(tmp_path)) == (64,) and not (tmp_path / "policy.npz").exists()

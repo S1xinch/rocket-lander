@@ -61,10 +61,11 @@ def _pick_xp(device):
     if device != "gpu":
         return np, "cpu", ""
     try:
-        from .backend import get_xp
-        xp = get_xp("gpu")
-        float(xp.ones(4).sum())
-        return xp, "gpu", ""
+        from .backend import get_xp, gpu_works
+        ok, why = gpu_works()
+        if not ok:
+            return np, "cpu", f"GPU couldn't run GPU code ({why}), evolving on the CPU."
+        return get_xp("gpu"), "gpu", ""
     except Exception as e:
         return np, "cpu", f"GPU not usable ({type(e).__name__}), evolving on the CPU."
 

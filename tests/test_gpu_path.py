@@ -78,6 +78,8 @@ def fake_gpu(monkeypatch):
     monkeypatch.setattr(ppo, "array_module", backend.array_module)
     monkeypatch.setattr(trainer, "get_xp", backend.get_xp)
     monkeypatch.setattr(trainer, "gpu_status", backend.gpu_status)
+    monkeypatch.setattr(trainer, "gpu_works", lambda: (True, ""))
+    monkeypatch.setattr(backend, "gpu_works", lambda: (True, ""))
     monkeypatch.setattr(trainer, "GPU_ENVS", 24)
     return xp
 

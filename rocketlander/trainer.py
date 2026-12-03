@@ -17,7 +17,7 @@ import numpy as np
 
 from .levels import LEVEL_NAMES, make_level, respawn
 from .ppo import GAMMA, Agent, gae
-from .backend import get_xp, gpu_status, to_host
+from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .sim import OBS_DIM, RouteMap
 
@@ -137,6 +137,11 @@ class Trainer:
         if device == "gpu" and not gpu_status()[0]:
             log(f"GPU not available ({gpu_status()[1]}) - using the CPU instead.")
             device = "cpu"
+        if device == "gpu":
+            ok, why = gpu_works()
+            if not ok:
+                log(f"GPU found but couldn't run GPU code ({why}) - using the CPU instead.")
+                device = "cpu"
         self.device = device
         self.xp = get_xp(device)
         if device == "gpu":

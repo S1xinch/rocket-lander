@@ -21,6 +21,7 @@ import numpy as np
 import pygame
 
 from . import __version__, settings, trainer, updater
+from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
 from .sim import H, N_RAYS, W, Level, Rocket, RouteMap, ray_distances
@@ -119,6 +120,7 @@ class App:
         self.train_workers = 0
         self.train_log = []
         self.confirm_reset = False
+        self.brain_view = BrainView()
 
         # world view placement
         avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
@@ -159,7 +161,7 @@ class App:
     # ------------------------------------------------------------ tabs
     def _build_tabs(self):
         names = [("train", "Train"), ("watch", "Watch"), ("replay", "Training Replay"),
-                 ("sandbox", "Sandbox"), ("settings", "Settings")]
+                 ("sandbox", "Sandbox"), ("brain", "Brain"), ("settings", "Settings")]
         x = 12
         self.tabs = []
         for key, label in names:
@@ -169,12 +171,13 @@ class App:
             x += w + 8
 
     def goto(self, key):
-        if self.screen_name == "train" and key != "train":
+        if self.screen_name in ("train", "brain") and key not in ("train", "brain"):
             self.reload_brain()
         self.screen_name = key
         self.drag = None
         {"train": self.start_train_view, "watch": self.start_watch, "replay": self.start_replay,
-         "sandbox": self.start_sandbox, "settings": self.start_train_view}[key]()
+         "sandbox": self.start_sandbox, "settings": self.start_train_view,
+         "brain": self.start_train_view}[key]()
 
     # ------------------------------------------------------------ brain + training
     def reload_brain(self):
@@ -812,6 +815,30 @@ class App:
                 for i, chunk in enumerate(self.wrap("The rocket hasn't learned anything yet. Press Start training "
                                                     "and watch: it will crash a lot before it figures it out.", PANEL_W - 32)):
                     self.text(chunk, (x0, yy + i * 20), color=MUTED)
+        elif name == "brain":
+            m = self.brain_meta()
+            self.text("The rocket's brain", (x0, y), self.f_med)
+            n_params = sum(w.size + b.size for w, b in self.policy.weights)
+            sizes = [self.policy.weights[0][0].shape[0]] + [w.shape[1] for w, _ in self.policy.weights]
+            lines = [f"Layers: {' > '.join(str(s) for s in sizes)}",
+                     f"Connections and biases: {n_params:,}",
+                     f"Trained for {m.get('timesteps', 0):,} steps" if m else "Not trained yet",
+                     "",
+                     "Left: the 48 numbers it senses. Middle: two layers of 128 neurons. "
+                     "Right: throttle and engine angle.",
+                     "",
+                     "Dots light up live as one rocket flies. Orange means positive, blue means negative, "
+                     "stronger colour means a bigger value.",
+                     "",
+                     f"Lines are the {EDGES_PER_LAYER} strongest connections per layer: orange pushes up, "
+                     "blue pushes down.",
+                     "",
+                     "Hover any dot to see what it is, what's driving it right now and what it feeds into."]
+            yy = y + 30
+            for line in lines:
+                for chunk in (self.wrap(line, PANEL_W - 32) or [""]):
+                    self.text(chunk, (x0, yy), color=INK if yy < y + 100 else MUTED)
+                    yy += 20
         elif name == "watch":
             self.text("Watch the AI", (x0, y), self.f_med)
             self.text(f"Level: {self.watch_level_n}. {LEVEL_NAMES[self.watch_level_n]}", (x0, y + 30))
@@ -916,12 +943,19 @@ class App:
         speed = self.cfg["speed"] if self.screen_name != "replay" else max(2, self.cfg["speed"])
         for _ in range(speed):
             {"train": self.update_train, "watch": self.update_watch, "replay": self.update_replay,
-             "sandbox": self.update_sandbox, "settings": self.update_train}[self.screen_name]()
+             "sandbox": self.update_sandbox, "settings": self.update_train,
+             "brain": self.update_train}[self.screen_name]()
 
         self.screen.fill((255, 255, 255))
-        self.draw_world()
-        self.draw_flyers()
         name = self.screen_name
+        if name == "brain":
+            area = pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1)
+            live = next((f for f in self.flyers if not f.rocket.done), self.flyers[0])
+            self.brain_view.draw(self.screen, area, self.policy, live.rocket.observe(), mouse,
+                                 (self.f_small, self.f_med))
+        else:
+            self.draw_world()
+            self.draw_flyers()
         if name in ("train", "settings"):
             m = self.brain_meta()
             n = self.train_view_level
@@ -995,7 +1029,7 @@ def main():
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         app = App(selftest=True)
         out = args[args.index("--selftest") + 1] if len(args) > args.index("--selftest") + 1 else None
-        for screen in ("watch", "replay", "sandbox", "settings"):
+        for screen in ("watch", "replay", "sandbox", "brain", "settings"):
             app.goto(screen)
             for _ in range(120):
                 app.frame([])

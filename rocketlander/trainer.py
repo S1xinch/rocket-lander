@@ -16,28 +16,28 @@ import numpy as np
 
 from .levels import LEVEL_NAMES, make_level
 from .ppo import GAMMA, Agent, gae
-from .sim import OBS_DIM, Rocket
+from .batch import RESULT_NAMES, TIMEOUT, BatchSim
+from .sim import OBS_DIM
 
 TOP_LEVEL = max(LEVEL_NAMES)
 PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6}
 PASS_WINDOW = 150
-BATCH = 8192
+ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
+LOCAL_ENVS = 64           # rockets when training in a single process
 CKPT_EVERY = 100_000
 
 
 # ---------------------------------------------------------------- rollouts
 class EnvSet:
-    """A handful of rockets in random levels, stepped together."""
+    """A batch of rockets in random levels, all stepped at once (see batch.py)."""
 
     def __init__(self, n, seed):
         self.rng = np.random.default_rng(seed)
         self.max_level = 1
-        self.rockets = []
-        self.levels = []
-        for _ in range(n):
-            n_ = self.pick()
-            self.rockets.append(Rocket(make_level(n_, self.rng)))
-            self.levels.append(n_)
+        self.sim = BatchSim(n)
+        self.levels = [0] * n
+        for i in range(n):
+            self.reset_one(i)
 
     def pick(self):
         if self.rng.random() < 0.5:
@@ -46,33 +46,35 @@ class EnvSet:
 
     def reset_one(self, i):
         n = self.pick()
-        r = self.rockets[i]
-        r.level = make_level(n, self.rng)
-        r.reset()
+        self.sim.set_level(i, make_level(n, self.rng))
         self.levels[i] = n
 
     def rollout(self, agent, n_steps):
-        E = len(self.rockets)
-        obs_buf = np.zeros((n_steps, E, OBS_DIM))
-        act_buf = np.zeros((n_steps, E, 2))
-        logp_buf = np.zeros((n_steps, E))
-        val_buf = np.zeros((n_steps, E))
-        rew_buf = np.zeros((n_steps, E))
-        done_buf = np.zeros((n_steps, E))
+        E = self.sim.n
+        obs_buf = np.zeros((n_steps, E, OBS_DIM), dtype=np.float32)
+        act_buf = np.zeros((n_steps, E, 2), dtype=np.float32)
+        logp_buf = np.zeros((n_steps, E), dtype=np.float32)
+        val_buf = np.zeros((n_steps, E), dtype=np.float32)
+        rew_buf = np.zeros((n_steps, E), dtype=np.float32)
+        done_buf = np.zeros((n_steps, E), dtype=np.float32)
         episodes = []
-        obs = np.stack([r.observe() for r in self.rockets]).astype(np.float64)
+        obs = self.sim.observe()
         for t in range(n_steps):
             a, logp, v = agent.act(obs, self.rng)
             obs_buf[t], act_buf[t], logp_buf[t], val_buf[t] = obs, a, logp, v
-            for i, r in enumerate(self.rockets):
-                rew_buf[t, i] = r.step(a[i])
-                if r.result == "timeout":   # out of time isn't the end of the world: count what would come next
-                    rew_buf[t, i] += GAMMA * agent.value(r.observe()[None].astype(np.float64))[0]
-                if r.done:
-                    done_buf[t, i] = 1.0
-                    episodes.append((self.levels[i], r.result))
+            rew, res = self.sim.step(a)
+            obs = self.sim.observe()
+            ended = np.nonzero(res)[0]
+            if len(ended):
+                timeout = res == TIMEOUT          # out of time isn't the end of the world: count what would come next
+                if timeout.any():
+                    rew[timeout] += GAMMA * agent.value(obs[timeout])
+                for i in ended:
+                    episodes.append((self.levels[i], RESULT_NAMES[res[i]]))
                     self.reset_one(i)
-                obs[i] = r.observe()
+                done_buf[t, ended] = 1.0
+                obs = self.sim.observe()
+            rew_buf[t] = rew
         last_v = agent.value(obs)
         adv, ret = gae(rew_buf, val_buf, done_buf, last_v)
         flat = lambda x: x.reshape(n_steps * E, *x.shape[2:])
@@ -96,12 +98,12 @@ def _worker(conn, n_envs, seed):
 
 # ---------------------------------------------------------------- learner
 class Trainer:
-    def __init__(self, brain_dir, n_workers=None, envs_per_worker=4, seed=None, log=print):
+    def __init__(self, brain_dir, n_workers=None, envs_per_worker=32, seed=None, log=print):
         self.brain = brain_dir
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
         if n_workers is None:
-            n_workers = max(1, min((os.cpu_count() or 2) - 1, 8))
+            n_workers = max(1, min((os.cpu_count() or 2) - 1, 6))
         self.n_workers = n_workers
         self.envs_per_worker = envs_per_worker
         self.seed = seed if seed is not None else int(time.time()) % 100000
@@ -151,7 +153,7 @@ class Trainer:
         if self.lock is None:
             raise RuntimeError("This brain is already being trained by another window or train.py.")
         if self.n_workers <= 1:
-            self.local_envs = EnvSet(self.envs_per_worker * 2, self.seed)
+            self.local_envs = EnvSet(LOCAL_ENVS, self.seed)
             return
         ctx = mp.get_context("spawn")
         for i in range(self.n_workers):
@@ -175,11 +177,10 @@ class Trainer:
     def collect(self):
         level = self.progress["level"]
         if not self.workers:
-            n_steps = BATCH // len(self.local_envs.rockets)
             self.local_envs.max_level = level
-            batch, eps = self.local_envs.rollout(self.agent, n_steps)
+            batch, eps = self.local_envs.rollout(self.agent, ROLLOUT_STEPS)
             return batch, eps
-        n_steps = max(64, BATCH // (self.n_workers * self.envs_per_worker))
+        n_steps = ROLLOUT_STEPS
         params = [p.copy() for p in self.agent.all_params()]
         for _, conn in self.workers:
             conn.send((params, level, n_steps))
@@ -201,6 +202,8 @@ class Trainer:
             self.hist[level].append(ok)
             p["episodes"] += 1
             p["landings"] += ok
+        # learning rate eases from 3e-4 to 1e-4 over the first 30M steps, then stays put
+        self.agent.opt.lr = 3e-4 - 2e-4 * min(1.0, p["timesteps"] / 30e6)
         stats = self.agent.update(batch)
         n = len(batch["obs"])
         p["timesteps"] += n

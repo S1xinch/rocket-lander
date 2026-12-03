@@ -1225,6 +1225,9 @@ def main():
         with open(args[args.index("--gpu-info") + 1], "w") as f:
             f.write(diagnostics())
         return
+    if "--swap-check" in args:
+        updater.swap_check(args[args.index("--swap-check") + 1])
+        return
     if "--evolve-check" in args:
         evolver.evolve_check(float(args[args.index("--evolve-check") + 1]))
         return

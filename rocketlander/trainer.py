@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from .levels import LEVEL_NAMES, make_level
-from .ppo import Agent, gae
+from .ppo import GAMMA, Agent, gae
 from .sim import OBS_DIM, Rocket
 
 TOP_LEVEL = max(LEVEL_NAMES)
@@ -66,6 +66,8 @@ class EnvSet:
             obs_buf[t], act_buf[t], logp_buf[t], val_buf[t] = obs, a, logp, v
             for i, r in enumerate(self.rockets):
                 rew_buf[t, i] = r.step(a[i])
+                if r.result == "timeout":   # out of time isn't the end of the world: count what would come next
+                    rew_buf[t, i] += GAMMA * agent.value(r.observe()[None].astype(np.float64))[0]
                 if r.done:
                     done_buf[t, i] = 1.0
                     episodes.append((self.levels[i], r.result))
@@ -106,6 +108,8 @@ class Trainer:
         self.agent = Agent(OBS_DIM, 2, seed=self.seed)
         self.progress = {"timesteps": 0, "episodes": 0, "landings": 0, "level": 1,
                          "updates": 0, "hist": {}, "next_ckpt": 0}
+        self.lock = None
+        check_brain(brain_dir)
         self.load()
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=PASS_WINDOW))
         for k, v in self.progress["hist"].items():
@@ -135,7 +139,7 @@ class Trainer:
 
     def meta(self):
         p = self.progress
-        return {"timesteps": p["timesteps"], "episodes": p["episodes"], "landings": p["landings"],
+        return {"obs_dim": OBS_DIM, "timesteps": p["timesteps"], "episodes": p["episodes"], "landings": p["landings"],
                 "level": p["level"], "updates": p["updates"], "rates": self.rates()}
 
     def rates(self):
@@ -143,6 +147,9 @@ class Trainer:
 
     # ---- workers
     def start_workers(self):
+        self.lock = take_lock(self.brain)
+        if self.lock is None:
+            raise RuntimeError("This brain is already being trained by another window or train.py.")
         if self.n_workers <= 1:
             self.local_envs = EnvSet(self.envs_per_worker * 2, self.seed)
             return
@@ -213,8 +220,38 @@ class Trainer:
             self.save()
         return stats
 
-    def checkpoints(self):
-        return sorted(glob.glob(os.path.join(self.brain, "checkpoints", "*.npz")))
+def take_lock(brain_dir):
+    """OS file lock so two trainers can't overwrite the same brain. Freed automatically if the process dies."""
+    f = open(os.path.join(brain_dir, "training.lock"), "a+")
+    try:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def check_brain(brain_dir):
+    """If an update changed the sensors, move the old brain aside instead of crashing on it."""
+    path = os.path.join(brain_dir, "policy.npz")
+    try:
+        with np.load(path) as d:
+            ok = d["w0"].shape[0] == OBS_DIM
+    except FileNotFoundError:
+        return True
+    except Exception:
+        ok = False
+    if not ok:
+        old = f"{brain_dir}-old-{int(time.time())}"
+        os.replace(brain_dir, old)
+        os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
+    return ok
 
 
 def reset_brain(brain_dir):
@@ -235,7 +272,11 @@ def background(brain_dir, cmd_q, out_q, n_workers):
     """Runs in its own process while the app shows live progress."""
     msgs = []
     tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append)
-    tr.start_workers()
+    try:
+        tr.start_workers()
+    except RuntimeError as e:
+        out_q.put({"type": "error", "msg": str(e)})
+        return
     out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "meta": tr.meta()})
     try:
         while True:

@@ -23,8 +23,7 @@ import pygame
 from . import __version__, settings, trainer, updater
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
-from .sim import (BODY_PTS, H, LEG_TIPS, N_RAYS, W, Level, Rocket, RouteMap,
-                  ray_distances)
+from .sim import H, N_RAYS, W, Level, Rocket, RouteMap, ray_distances
 
 WIN_W, WIN_H = 1000, 820
 PANEL_W = 330
@@ -109,12 +108,13 @@ class App:
         self.selftest = selftest
 
         self.brain = settings.brain_dir()
+        brain_ok = trainer.check_brain(self.brain)
         self.policy = None
         self.reload_brain()
         self.train_proc = None
         self.train_cmd = None
         self.train_out = None
-        self.train_status = "Not training"
+        self.train_status = "Not training" if brain_ok else "This version's rocket sees differently, so your old brain was moved aside. Training starts fresh."
         self.train_sps = 0.0
         self.train_workers = 0
         self.train_log = []
@@ -230,6 +230,8 @@ class App:
                     self.train_workers = msg["workers"]
                     self.train_status = f"Training on {msg['workers']} CPU processes"
                     self.policy.meta = msg["meta"]
+                elif msg["type"] == "error":
+                    self.train_status = msg["msg"]
                 elif msg["type"] == "stopped":
                     self.train_status = "Stopped. Progress saved."
                     self.reload_brain()
@@ -262,7 +264,6 @@ class App:
 
     def start_train_view(self):
         self.train_view_level = self.train_level()
-        self.watch_level_n_saved = getattr(self, "watch_level_n", 6)
         self.new_train_round()
 
     def new_train_round(self):
@@ -531,6 +532,7 @@ class App:
         if not updater.is_frozen():
             self.update_status = "Running from source: use 'git pull' to update."
             return
+        self.stop_training(wait=True)   # save progress and don't leave a trainer running behind the restart
 
         def work():
             try:
@@ -597,8 +599,8 @@ class App:
             pygame.draw.line(self.screen, (140, 170, 220), a,
                              (a[0] - math.copysign(6, wind), a[1] - 4), 2)
 
-    def draw_rocket(self, r, alpha=255, rays=False):
-        surf = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA) if alpha < 255 else self.screen
+    def draw_rocket(self, r, alpha=255, rays=False, surf=None):
+        surf = surf or self.screen
         c, s = math.cos(r.a), math.sin(r.a)
 
         def tp(px, py):
@@ -631,8 +633,6 @@ class App:
         if r.result == "crashed":
             cx, cy = self.w2s(r.x, r.y)
             pygame.draw.circle(surf, (*RED, min(alpha, 160)), (cx, cy), 10, 3)
-        if alpha < 255:
-            self.screen.blit(surf, (0, 0))
 
     def draw_flyers(self):
         for f in self.flyers:
@@ -641,10 +641,12 @@ class App:
                 if len(pts) > 1:
                     col = (150, 200, 160) if f.rocket.result == "landed" else (200, 205, 215)
                     pygame.draw.lines(self.screen, col, False, pts, 1)
-        for f in self.flyers:
-            r = f.rocket
-            if r.done and r.result != "landed":
-                self.draw_rocket(r, alpha=int(70 * f.fade + 20))
+        ghosts = [f for f in self.flyers if f.rocket.done and f.rocket.result != "landed"]
+        if ghosts:
+            layer = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+            for f in ghosts:
+                self.draw_rocket(f.rocket, alpha=int(70 * f.fade + 20), surf=layer)
+            self.screen.blit(layer, (0, 0))
         for f in self.flyers:
             r = f.rocket
             if not r.done or r.result == "landed":
@@ -946,8 +948,7 @@ class App:
         self.draw_panel(mouse)
         self.banner = self.draw_update_banner(mouse)
 
-    def run(self, max_frames=None, screenshot=None):
-        frames = 0
+    def run(self):
         while True:
             events = pygame.event.get()
             if any(e.type == pygame.QUIT for e in events):
@@ -956,11 +957,6 @@ class App:
             self.frame(events)
             pygame.display.flip()
             self.clock.tick(60)
-            frames += 1
-            if max_frames and frames >= max_frames:
-                if screenshot:
-                    pygame.image.save(self.screen, screenshot)
-                break
         pygame.quit()
 
 
@@ -1000,7 +996,6 @@ def main():
         out = args[args.index("--selftest") + 1] if len(args) > args.index("--selftest") + 1 else None
         for screen in ("watch", "replay", "sandbox", "settings"):
             app.goto(screen)
-            app.run_frames = 0
             for _ in range(120):
                 app.frame([])
             if out:

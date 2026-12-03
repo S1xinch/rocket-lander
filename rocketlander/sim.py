@@ -20,8 +20,6 @@ MAX_STEPS = 500
 ANG_DAMP = 0.6
 MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
 
-HALF_LEN = 1.0
-HALF_WID = 0.25
 LEG_TIPS = np.array([[-0.6, -1.15], [0.6, -1.15]])
 BODY_PTS = np.array([[0.0, 1.0], [-0.25, 0.5], [0.25, 0.5], [-0.25, -0.9], [0.25, -0.9],
                      [-0.6, -1.15], [0.6, -1.15]])
@@ -74,7 +72,7 @@ class RouteMap:
         self.key = None
 
     def build(self, level: Level, solids: np.ndarray):
-        key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids.tobytes())
+        key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids[:-1].tobytes())  # last row is the pad
         if key == self.key:
             return
         self.key = key

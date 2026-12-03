@@ -2,12 +2,15 @@
 
 Physics: every joint is a 1 kg point. Bones are stiff springs, muscles are softer springs whose
 rest length the brain stretches or shortens by up to 35%. A joint touching the ground stops
-sinking and gets friction, which is what lets a creature push itself along. A whole population
+sinking and gets friction, which is what lets a creature push itself along. Wings are bones with a surface: air pushes back on them when they move
+sideways through it, so a flap can lift. In water every link is pushed back like that, and
+buoyancy nearly cancels gravity. A whole population
 with the same body is stepped at once, as arrays (numpy, or CuPy on an NVIDIA card).
 
 Learning: a genetic algorithm. Each creature's brain is a small neural network whose weights are
 its genes. Every generation all creatures try the task, the best are kept, and the rest of the
-next generation is bred from good parents with a few random mutations.
+next generation is bred from good parents with a few random mutations. If the body evolves too,
+each creature's genes end with an offset for every joint, so bone lengths change with the brain.
 """
 from __future__ import annotations
 
@@ -33,6 +36,11 @@ MAX_JOINTS = 24
 HIDDEN = (12,)
 BRAINS = [(), (8,), (12,), (16,), (24,), (32,), (16, 16), (24, 24), (32, 32)]   # choices in the Evolve panel
 CLOCK_HZ = 1.0
+WORLDS = {"moon": ("Moon", 1.62), "mars": ("Mars", 3.71), "earth": ("Earth", 9.81), "heavy": ("Heavy", 15.0)}
+WING_DRAG = 3.0              # air push on a wing, per metre of wing, per (m/s)^2
+WATER_DRAG = 30.0            # water push on any link, the same way
+BUOYANCY = 0.95              # under water a joint feels only 5% of gravity
+SHAPE_RANGE = 0.4            # an evolving body can move each joint up to this far, metres
 
 
 # ---------------------------------------------------------------- bodies
@@ -42,9 +50,11 @@ class Body:
     bones: list = field(default_factory=list)      # [[a, b], ...] joint indices
     muscles: list = field(default_factory=list)
     name: str = "Creature"
+    wings: list = field(default_factory=list)      # bones with a surface the air pushes on
 
     def links(self):
-        return [tuple(l) for l in self.bones] + [tuple(l) for l in self.muscles]
+        """Stiff links first (bones, then wings), muscles last: World relies on this order."""
+        return [tuple(l) for l in self.bones + self.wings + self.muscles]
 
     def length(self, a, b):
         (x0, y0), (x1, y1) = self.joints[a], self.joints[b]
@@ -71,22 +81,29 @@ class Body:
             return "Every joint needs to be connected to the rest of the body."
         return None
 
-    def start_positions(self):
-        """Joints moved so the body stands just above the ground, starting at x = 0."""
-        p = np.array(self.joints, dtype=np.float64).reshape(-1, 2)
-        p[:, 0] -= p[:, 0].min()
-        p[:, 1] -= p[:, 1].min() - 0.02
+    def start_positions(self, offsets=None):
+        """Joints (plus any evolved offsets, shape (n, J, 2)) moved so each body stands just above
+        the ground, starting at x = 0. Returns (n, J, 2), n = 1 without offsets."""
+        p = np.array(self.joints, dtype=np.float64).reshape(1, -1, 2)
+        if offsets is not None:
+            p = p + offsets
+        p[..., 0] -= p[..., 0].min(1, keepdims=True)
+        p[..., 1] -= p[..., 1].min(1, keepdims=True) - 0.02
         return p
 
     def to_dict(self):
-        return {"name": self.name, "joints": [list(map(float, j)) for j in self.joints],
-                "bones": [list(map(int, l)) for l in self.bones],
-                "muscles": [list(map(int, l)) for l in self.muscles]}
+        d = {"name": self.name, "joints": [list(map(float, j)) for j in self.joints],
+             "bones": [list(map(int, l)) for l in self.bones],
+             "muscles": [list(map(int, l)) for l in self.muscles]}
+        if self.wings:          # left out when empty, so bodies saved before wings still match
+            d["wings"] = [list(map(int, l)) for l in self.wings]
+        return d
 
     @classmethod
     def from_dict(cls, d):
         return cls([list(j) for j in d["joints"]], [list(l) for l in d["bones"]],
-                   [list(l) for l in d["muscles"]], d.get("name", "Creature"))
+                   [list(l) for l in d["muscles"]], d.get("name", "Creature"),
+                   [list(l) for l in d.get("wings", [])])
 
     def save(self, path):
         with open(path, "w") as f:
@@ -133,7 +150,15 @@ def _hopper():
     return Body(j, bones, muscles, "Hopper")
 
 
-PRESETS = {"Walker": _walker, "Crawler": _crawler, "Worm": _worm, "Hopper": _hopper}
+def _bird():
+    # seen from the front: a body with two-part wings. Shoulder muscles flap, tip muscles fold.
+    j = [[1.0, 0.6], [1.0, 0.0], [0.4, 0.75], [-0.2, 0.6], [1.6, 0.75], [2.2, 0.6]]
+    wings = [[0, 2], [2, 3], [0, 4], [4, 5]]
+    muscles = [[1, 2], [1, 4], [0, 3], [0, 5]]
+    return Body(j, [[0, 1]], muscles, "Bird", wings)
+
+
+PRESETS = {"Walker": _walker, "Crawler": _crawler, "Worm": _worm, "Hopper": _hopper, "Bird": _bird}
 
 
 # ---------------------------------------------------------------- tasks
@@ -146,6 +171,8 @@ class Task:
     ys: list
     score: str                # what the fitness number means
     goal: str
+    water: float = 0.0        # height of the water surface; 0 means no water
+    start_y: float = 0.0      # creatures start this high above the ground
 
 
 def _flat():
@@ -179,6 +206,10 @@ TASKS = {
     "jump": Task("jump", "Jump", 6, *_flat(), "metres up", "Get every joint as high off the ground as possible."),
     "climb": Task("climb", "Climb", 15, *_hills(), "metres climbed", "Climb the hill: slopes get steeper the higher you go."),
     "obstacles": Task("obstacles", "Obstacles", 12, *_hurdles(), "metres", "Run right over bumps that keep getting taller."),
+    "fly": Task("fly", "Fly", 10, *_flat(), "metres up on average",
+                "Stay as high as you can for all 10 seconds. Moving right while in the air adds a little."),
+    "swim": Task("swim", "Swim", 12, *_flat(), "metres", "Swim right through deep water. Every link pushes on the water.",
+                 water=8.0, start_y=3.0),
 }
 
 
@@ -200,6 +231,17 @@ def random_genomes(n, sizes, rng):
     return np.concatenate(parts, axis=1).astype(np.float32)
 
 
+def n_shape(body, shape):
+    """Genes on the end of each genome for an evolving body: an (x, y) offset per joint."""
+    return 2 * len(body.joints) if shape else 0
+
+
+def offsets(genomes, sizes, body):
+    """The evolved joint offsets in metres, (n, J, 2), or None if the body doesn't evolve."""
+    g = np.asarray(to_host(genomes))[:, n_genes(sizes):]
+    return SHAPE_RANGE * np.tanh(g.reshape(len(g), len(body.joints), 2).astype(np.float64)) if g.size else None
+
+
 def unpack(genomes, sizes):
     """Genes -> [(W (n, a, b), bias (n, b)), ...] as views into the genome array."""
     n, out, i = genomes.shape[0], [], 0
@@ -215,20 +257,28 @@ def unpack(genomes, sizes):
 class World:
     """n creatures with the same body, stepped together."""
 
-    def __init__(self, body, task, n, xp=np):
-        self.xp, self.n, self.task = xp, n, task
-        self.p0 = body.start_positions()
+    def __init__(self, body, task, n, xp=np, gravity=G, shapes=None):
+        """shapes: evolved joint offsets (n, J, 2) from offsets(), or None for the body as drawn."""
+        self.xp, self.n, self.task, self.gravity = xp, n, task, gravity
+        p0 = body.start_positions(shapes)
+        p0[..., 1] += task.start_y
         self.J, self.M = len(body.joints), len(body.muscles)
         links = body.links()
-        self.S, nb = len(links), len(body.bones)
-        self.ia = xp.asarray([a for a, _ in links])
-        self.ib = xp.asarray([b for _, b in links])
+        self.S, nb = len(links), len(body.bones) + len(body.wings)
+        a_idx, b_idx = [a for a, _ in links], [b for _, b in links]
+        self.ia, self.ib = xp.asarray(a_idx), xp.asarray(b_idx)
         inc = np.zeros((self.S, self.J))
         for s, (a, b) in enumerate(links):
             inc[s, a], inc[s, b] = 1.0, -1.0
         self.inc = xp.asarray(inc)
-        rest = np.array([np.linalg.norm(self.p0[b] - self.p0[a]) for a, b in links])
-        self.rest0 = xp.asarray(rest)
+        rest = np.maximum(np.linalg.norm(p0[:, b_idx] - p0[:, a_idx], axis=-1), MIN_LEN / 2)
+        self.p0 = xp.asarray(np.broadcast_to(p0, (n, self.J, 2)).copy())
+        self.rest0 = xp.asarray(np.broadcast_to(rest, (n, self.S)).copy())
+        # sideways push from air (wings only) and water (every link, wings twice as much)
+        wing = np.array([0.0] * len(body.bones) + [1.0] * len(body.wings) + [0.0] * self.M)
+        self.fluid = bool(wing.any() or task.water)
+        self.air_k, self.water_k = xp.asarray(WING_DRAG * wing), xp.asarray(WATER_DRAG * (1 + wing))
+        self.share = xp.asarray(np.abs(inc))
         self.k = xp.asarray([BONE_K] * nb + [MUSCLE_K] * self.M)
         self.c = xp.asarray([BONE_C] * nb + [MUSCLE_C] * self.M)
         self.nb = nb
@@ -239,7 +289,7 @@ class World:
 
     def reset(self):
         xp, n = self.xp, self.n
-        self.p = xp.tile(xp.asarray(self.p0)[None], (n, 1, 1))
+        self.p = self.p0.copy()
         self.v = xp.zeros_like(self.p)
         self.act = xp.zeros((n, self.M))
         self.contact = xp.zeros((n, self.J))
@@ -249,6 +299,8 @@ class World:
         self.com0 = self.p.mean(1)
         self.best_low = xp.zeros(n)
         self.best_rise = xp.zeros(n)
+        self.sum_low = xp.zeros(n)
+        self.air_dx = xp.zeros(n)
 
     def ground(self, x):
         xp = self.xp
@@ -265,7 +317,7 @@ class World:
         rel = (self.p - com[:, None, :])
         vel = self.v * 0.2
         lens = xp.sqrt(((self.p[:, self.ib[self.nb:]] - self.p[:, self.ia[self.nb:]]) ** 2).sum(-1))
-        stretch = lens / self.rest0[self.nb:] - 1
+        stretch = lens / self.rest0[:, self.nb:] - 1
         gh, _ = self.ground(com[:, 0])
         ph = 2 * math.pi * CLOCK_HZ * self.t
         glob = xp.stack([xp.full(self.n, math.sin(ph)), xp.full(self.n, math.cos(ph)),
@@ -287,15 +339,21 @@ class World:
         follow = min(1.0, MUSCLE_SPEED * h)
         for _ in range(SUBSTEPS):
             self.act += (targets - self.act) * follow
-            rest = xp.concatenate([xp.broadcast_to(self.rest0[:self.nb], (self.n, self.nb)),
-                                   self.rest0[self.nb:] * (1 + MUSCLE_RANGE * self.act)], axis=1)
+            rest = xp.concatenate([self.rest0[:, :self.nb],
+                                   self.rest0[:, self.nb:] * (1 + MUSCLE_RANGE * self.act)], axis=1)
             d = self.p[:, self.ib] - self.p[:, self.ia]
             ln = xp.sqrt((d ** 2).sum(-1)) + 1e-9
             u = d / ln[..., None]
             vrel = ((self.v[:, self.ib] - self.v[:, self.ia]) * u).sum(-1)
             f = self.k * (ln - rest) + self.c * vrel
             self.v += h * xp.einsum("nsd,sj->njd", f[..., None] * u, self.inc)
-            self.v[..., 1] -= G * h
+            if self.fluid:
+                self._push(u, ln, h)
+            if self.task.water:
+                wet = self.p[..., 1] < self.task.water
+                self.v[..., 1] -= xp.where(wet, (1 - BUOYANCY) * self.gravity, self.gravity) * h
+            else:
+                self.v[..., 1] -= self.gravity * h
             self.v *= 1 - AIR_DRAG * h
             self.p += h * self.v
             # ground
@@ -320,12 +378,27 @@ class World:
         self._guard()
         self._track()
 
+    def _push(self, u, ln, h):
+        """Air or water pushes back on each link moving sideways (a flat plate: force ~ speed^2),
+        half on each end joint. Written so the push can slow a link to a stop but never reverse it."""
+        xp = self.xp
+        nrm = xp.stack([-u[..., 1], u[..., 0]], axis=-1)
+        vm = 0.5 * (self.v[:, self.ia] + self.v[:, self.ib])
+        vn = (vm * nrm).sum(-1)
+        k = self.air_k
+        if self.task.water:
+            wet = 0.5 * (self.p[:, self.ia, 1] + self.p[:, self.ib, 1]) < self.task.water
+            k = xp.where(wet, self.water_k, self.air_k)
+        c = 0.5 * k * ln * h * xp.abs(vn)
+        dv = -vn * c / (1 + c)
+        self.v += xp.einsum("nsd,sj->njd", dv[..., None] * nrm, self.share)
+
     def _guard(self):
         xp = self.xp
         bad = ~xp.isfinite(self.p).all(axis=(1, 2)) | (xp.abs(self.p) > 1e4).any(axis=(1, 2))
         if bool(bad.any()):
             self.dead |= bad
-            self.p[bad] = xp.asarray(self.p0)
+            self.p[bad] = self.p0[bad]
             self.v[bad] = 0
             self.act[bad] = 0
             self.v[self.dead] = 0
@@ -336,6 +409,8 @@ class World:
         low = (self.p[..., 1] - gh).min(1)
         self.best_low = xp.maximum(self.best_low, low)
         self.best_rise = xp.maximum(self.best_rise, self.com()[:, 1] - self.com0[:, 1])
+        self.sum_low += low
+        self.air_dx += xp.where(low > 0.2, self.v[..., 0].mean(1) * TICK, 0.0)
 
     def fitness(self):
         xp, key = self.xp, self.task.key
@@ -345,15 +420,22 @@ class World:
             f = self.best_low + 0.25 * self.best_rise
         elif key == "climb":
             f = self.ground(com[:, 0])[0] + 0.1 * dx
+        elif key == "fly":
+            f = self.sum_low / max(self.steps, 1) + 0.1 * self.air_dx
         else:
             f = dx
         return xp.where(self.dead, -1.0, f)
 
 
-def evaluate(body, task, genomes, sizes, xp=np):
+def make_world(body, task, genomes, sizes, xp=np, gravity=G):
+    """A World for these genomes (brain genes, then any body genes) and the brain layers to drive it."""
+    w = World(body, task, genomes.shape[0], xp, gravity, offsets(genomes, sizes, body))
+    return w, unpack(xp.asarray(genomes[:, :n_genes(sizes)], dtype=xp.float64), sizes)
+
+
+def evaluate(body, task, genomes, sizes, xp=np, gravity=G):
     """Run every genome's creature through the task; returns fitness per creature (numpy)."""
-    w = World(body, task, genomes.shape[0], xp)
-    layers = unpack(xp.asarray(genomes, dtype=xp.float64), sizes)
+    w, layers = make_world(body, task, genomes, sizes, xp, gravity)
     for _ in range(int(round(task.seconds / TICK))):
         w.tick(w.think(layers))
     return to_host(w.fitness())
@@ -365,11 +447,13 @@ class Evolution:
 
     TOP = 10                    # how many of each generation are kept for watching
 
-    def __init__(self, body, task, pop=200, hidden=HIDDEN, seed=None):
+    def __init__(self, body, task, pop=200, hidden=HIDDEN, seed=None, world="earth", shape=False):
         self.body, self.task, self.hidden = body, task, tuple(hidden)
+        self.world, self.shape = world, bool(shape)
         self.sizes = layer_sizes(body, hidden)
         self.rng = np.random.default_rng(seed)
-        self.genomes = random_genomes(pop, self.sizes, self.rng)
+        brain = random_genomes(pop, self.sizes, self.rng)
+        self.genomes = np.concatenate([brain, np.zeros((pop, n_shape(body, shape)), np.float32)], axis=1)
         self.gen = 0
         self.history = []                       # (best, mean) per generation
         self.best_fit, self.best_genome = -np.inf, self.genomes[0].copy()
@@ -394,7 +478,7 @@ class Evolution:
         return g
 
     def step(self, xp=np):
-        fit = evaluate(self.body, self.task, self.genomes, self.sizes, xp)
+        fit = evaluate(self.body, self.task, self.genomes, self.sizes, xp, WORLDS[self.world][1])
         order = np.argsort(-fit)
         best = float(fit[order[0]])
         self.history.append((best, float(np.mean(fit))))
@@ -423,6 +507,7 @@ class Evolution:
         return {"genomes": self.genomes, "gen": self.gen, "history": np.array(self.history, float).reshape(-1, 2),
                 "best_fit": self.best_fit, "best_genome": self.best_genome, "top": self.top,
                 "top_fit": self.top_fit, "sizes": np.array(self.sizes), "task": self.task.key,
+                "world": self.world, "shape": self.shape,
                 "body": json.dumps(self.body.to_dict())}
 
     def save(self, path):
@@ -431,13 +516,17 @@ class Evolution:
         os.replace(path + ".tmp.npz", path)
 
     @classmethod
-    def load(cls, path, body, task, pop, hidden=HIDDEN):
+    def load(cls, path, body, task, pop, hidden=HIDDEN, world="earth", shape=False):
         d = np.load(path)
         if json.loads(str(d["body"])) != body.to_dict() or str(d["task"]) != task.key:
             raise ValueError("saved evolution is for a different body or task")
+        saved_world = str(d["world"]) if "world" in d else "earth"          # saves from before v0.8
+        saved_shape = bool(d["shape"]) if "shape" in d else False
+        if saved_world != world or saved_shape != bool(shape):
+            raise ValueError("saved evolution is for a different world or body setting")
         if [int(s) for s in d["sizes"]] != layer_sizes(body, hidden):
             raise ValueError("saved evolution has a different brain size")
-        e = cls(body, task, pop, hidden=hidden)
+        e = cls(body, task, pop, hidden=hidden, world=world, shape=shape)
         e.genomes, e.gen = d["genomes"].astype(np.float32), int(d["gen"])
         e.history = [tuple(map(float, r)) for r in d["history"]]
         e.best_fit, e.best_genome = float(d["best_fit"]), d["best_genome"].astype(np.float32)

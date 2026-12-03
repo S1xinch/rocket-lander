@@ -45,24 +45,6 @@ def release(tmp_path, app_dir, edition, exe, version="9.9.9", full_name=None):
     return {"version": version, "url": assets[full_name][0], "assets": assets, "newer": True, "notes": ""}
 
 
-def apply_swap(launched):
-    """Do what swap.bat would do on Windows, reading it back from the script."""
-    bat = open(launched[-1][2]).read()
-    line = next(x for x in bat.splitlines() if x.startswith("robocopy"))
-    new_dir, app_dir = line.split('"')[1], line.split('"')[3]
-    for dirpath, _, names in os.walk(new_dir):
-        for n in names:
-            src = os.path.join(dirpath, n)
-            dst = os.path.join(app_dir, os.path.relpath(src, new_dir))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)
-    removed = os.path.join(os.path.dirname(launched[-1][2]), "removed.txt")
-    if os.path.exists(removed):
-        for rel in open(removed).read().split():
-            os.remove(os.path.join(app_dir, *rel.split("\\")))
-    return bat
-
-
 def test_pack_grouping_splits_big_folders(monkeypatch):
     monkeypatch.setattr(make_update_packs, "PACK_LIMIT", 100)
     files = [("_internal/nvidia/cublas/a.dll", 80), ("_internal/nvidia/cudart/b.dll", 60),
@@ -101,16 +83,17 @@ def test_patch_downloads_only_changed_packs(tmp_path, monkeypatch, fake_frozen):
         updater.install(info)
     assert "RocketLander-GPU-windows.zip" not in fetched                 # no full download
     assert not any("nvidia" in f for f in fetched)                       # the big unchanged pack stayed put
-    assert open(os.path.join(installed, "RocketLander-GPU.exe"), "rb").read() == b"exe v1"   # nothing swapped yet
-
-    bat = apply_swap(fake_frozen)
-    assert "/MIR" not in bat and "/E" in bat
+    exe = os.path.join(installed, "RocketLander-GPU.exe")
+    assert fake_frozen == [[exe]]                                        # new version started straight away
+    assert open(exe + ".rlold", "rb").read() == b"exe v1"                # running exe renamed aside, not overwritten
     assert open(os.path.join(installed, "RocketLander-GPU.exe"), "rb").read() == b"exe v2"
     assert open(os.path.join(installed, "_internal", "numpy", "new.pyd"), "rb").read() == b"added"
     assert not os.path.exists(os.path.join(installed, "_internal", "dropped.txt"))
     assert open(user_file).read() == "keep me"                           # never deletes files it didn't install
     manifest = json.load(open(os.path.join(installed, "update-manifest.json")))
     assert updater.plan_patch(manifest, installed) == ([], [], [])       # now matches the release exactly
+    updater.cleanup_old()                                                # next start tidies the leftovers
+    assert not [f for _, _, fs in os.walk(installed) for f in fs if f.endswith(".rlold")]
 
 
 def test_corrupt_pack_falls_back_to_full_download(tmp_path, monkeypatch, fake_frozen):
@@ -132,8 +115,24 @@ def test_corrupt_pack_falls_back_to_full_download(tmp_path, monkeypatch, fake_fr
     with pytest.raises(SystemExit):
         updater.install(info, status=statuses.append)
     assert any("full app" in s for s in statuses)
-    apply_swap(fake_frozen)
     assert open(os.path.join(installed, "_internal", "a.pyd"), "rb").read() == b"a2"
+
+
+def test_failed_swap_puts_everything_back(tmp_path, monkeypatch):
+    app = make_app(str(tmp_path / "app"), "RocketLander.exe", {"_internal/a.pyd": b"a1", "_internal/b.pyd": b"b1"})
+    new = make_app(str(tmp_path / "new"), "RocketLander.exe",
+                   {"RocketLander.exe": b"exe2", "_internal/a.pyd": b"a2", "_internal/b.pyd": b"b2"})
+    real_move = updater.shutil.move
+
+    def move(src, dst):
+        if dst.endswith("b.pyd"):
+            raise PermissionError("in use")
+        return real_move(src, dst)
+    monkeypatch.setattr(updater.shutil, "move", move)
+    with pytest.raises(PermissionError):
+        updater.swap_in(new, app, removed=["_internal/a.pyd"])
+    got = {f: open(os.path.join(dp, f), "rb").read() for dp, _, fs in os.walk(app) for f in fs}
+    assert got == {"RocketLander.exe": b"exe", "a.pyd": b"a1", "b.pyd": b"b1"}
 
 
 def test_unsafe_manifest_paths_are_refused():

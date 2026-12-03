@@ -7,9 +7,9 @@ The app hashes its own files, downloads only the packs holding files that differ
 extracted file against the manifest, and swaps them in after it has closed. If anything is missing
 or looks wrong, or the patch would be nearly as big as the whole app, it downloads the full zip.
 
-Windows lets a running .exe or loaded DLL be renamed but not overwritten, so the swap runs from a
-small batch file that waits for the app to exit, copies the new files over it, deletes files that
-the new version no longer has, and starts the app again.
+Windows lets a running .exe or loaded DLL be renamed but not overwritten, so the update
+renames each old file aside (*.rlold), moves the new one in, starts the new version and closes.
+The leftovers are deleted the next time the app starts.
 
 Older one-file installs (a single RocketLander.exe) move to the folder app on their next update:
 the folder goes next to the old exe as "RocketLander", and the old exe is replaced by a shortcut.
@@ -123,6 +123,7 @@ def cleanup_old():
     olds = [old_path(app)]
     if not IS_MAC:
         olds.append(os.path.join(os.path.dirname(os.path.dirname(app)), "RocketLander.old.exe"))
+        olds += glob.glob(os.path.join(os.path.dirname(app), "**", "*" + OLD_SUFFIX), recursive=True)
     for old in olds:
         try:
             if os.path.isdir(old):
@@ -234,40 +235,80 @@ def build_patch(manifest, changed, pack_files, staging):
         json.dump(manifest, f)
 
 
-def swap_script(pid, new_dir, app_dir, exe, tmp, removed_list=None):
-    """Windows batch file: wait for this app to close, copy the new files over it, delete files the
-    new version dropped, start it again. Copies over (robocopy /E), never mirrors, so nothing else in
-    the folder can be deleted. The update manifest is copied last, so it only records a finished swap."""
-    lines = [
-        "@echo off",
-        ":wait",
-        f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)',
-        f'robocopy "{new_dir}" "{app_dir}" /E /IS /IT /R:30 /W:1 /XF {LOCAL_MANIFEST} /NFL /NDL /NJH /NJS /NP >nul',
-        "if errorlevel 8 goto start",
-    ]
-    if removed_list:
-        lines.append(f'for /f "usebackq delims=" %%f in ("{removed_list}") do del /f /q "{app_dir}\\%%f" 2>nul')
-    lines += [
-        f'if exist "{new_dir}\\{LOCAL_MANIFEST}" copy /y "{new_dir}\\{LOCAL_MANIFEST}" "{app_dir}\\{LOCAL_MANIFEST}" >nul',
-        ":start",
-        f'start "" "{exe}"',
-        f'rmdir /s /q "{tmp}"',
-        'del "%~f0"',
-    ]
-    return "\r\n".join(lines)
+OLD_SUFFIX = ".rlold"
+
+
+def swap_in(new_dir, app_dir, removed=()):
+    """Move the new files into the app folder while the app is still running. Windows won't let a running
+    exe or loaded DLL be overwritten, but it does let it be renamed, so each old file is renamed to
+    *.rlold first (cleanup_old deletes them next start). If any step fails, everything done so far is put
+    back and the error is raised, so a failed update leaves the app as it was. Copies over, never mirrors,
+    and the update manifest goes in last, so it only records a finished swap."""
+    done = []                                   # (path, backup or None, new file goes here)
+
+    def set_aside(dest):
+        backup, n = dest + OLD_SUFFIX, 1
+        while os.path.exists(backup):           # a leftover still in use from the last update
+            try:
+                os.remove(backup)
+            except OSError:
+                backup, n = f"{dest}.{n}{OLD_SUFFIX}", n + 1
+        os.replace(dest, backup)
+        return backup
+
+    files = []
+    for dirpath, _, names in os.walk(new_dir):
+        for name in names:
+            rel = os.path.relpath(os.path.join(dirpath, name), new_dir)
+            files.append(rel)
+    files.sort(key=lambda r: r == LOCAL_MANIFEST)
+    try:
+        for rel in files:
+            dest = os.path.join(app_dir, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            backup = set_aside(dest) if os.path.exists(dest) else None
+            done.append((dest, backup, True))
+            shutil.move(os.path.join(new_dir, rel), dest)
+        for rel in removed:
+            dest = os.path.join(app_dir, safe_rel(rel))
+            if os.path.isfile(dest):
+                done.append((dest, set_aside(dest), False))
+    except Exception:
+        for path, backup, placed in reversed(done):
+            try:
+                if placed and os.path.exists(path):
+                    os.remove(path)
+                if backup:
+                    os.replace(backup, path)
+            except OSError:
+                pass
+        raise
+
+
+def swap_check(out):
+    """Build check (--swap-check): swap in copies of the running exe and a loaded DLL, which is the part
+    of an update Windows is fussy about, and write down whether it worked."""
+    import pygame.base
+    app_dir = os.path.dirname(sys.executable)
+    tmp = tempfile.mkdtemp(prefix="rocketlander-swapcheck-")
+    for f in (sys.executable, pygame.base.__file__):
+        dest = os.path.join(tmp, os.path.relpath(f, app_dir))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(f, dest)
+    try:
+        swap_in(tmp, app_dir)
+        msg = "swap ok"
+    except Exception as e:
+        msg = f"swap failed: {e!r}"
+    with open(out, "w") as f:
+        f.write(msg + "\n")
 
 
 def run_swap(new_dir, app_dir, exe, tmp, removed=()):
-    removed_list = None
-    if removed:
-        removed_list = os.path.join(tmp, "removed.txt")
-        with open(removed_list, "w") as f:
-            f.write("\n".join(r.replace("/", "\\") for r in removed) + "\n")
-    bat = os.path.join(tmp, "swap.bat")
-    with open(bat, "w") as f:
-        f.write(swap_script(os.getpid(), new_dir, app_dir, exe, tmp, removed_list))
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=fresh_env())
+    """Swap the new files in, then start the new version and close this one."""
+    swap_in(new_dir, app_dir, removed)
+    shutil.rmtree(tmp, ignore_errors=True)
+    subprocess.Popen([exe], cwd=app_dir, close_fds=True, env=fresh_env())
     os._exit(0)
 
 

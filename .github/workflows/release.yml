@@ -61,6 +61,13 @@ jobs:
           Get-Content info.txt
           if (-not (Select-String -Path info.txt -Pattern 'frozen: True')) { throw "The folder app did not start" }
 
+      - name: Check an update can swap files while the app runs
+        run: |
+          Start-Process -FilePath dist\folder\RocketLander\RocketLander.exe -ArgumentList '--swap-check','swap.txt' -Wait
+          Get-Content swap.txt
+          if (-not (Select-String -Path swap.txt -Pattern 'swap ok')) { throw "Swapping files in a running app failed" }
+          Get-ChildItem dist\folder\RocketLander -Recurse -Filter *.rlold | Remove-Item
+
       - name: Patch-update packs and full zip
         run: |
           python tools/make_update_packs.py dist/folder/RocketLander win RocketLander.exe "$(python -c 'import rocketlander; print(rocketlander.__version__)')" dist/update
@@ -179,6 +186,13 @@ jobs:
           if (Select-String -Path gpuinfo.txt -Pattern 'library folders: 0$') { throw "NVIDIA libraries were not bundled" }
           if (-not (Select-String -Path gpuinfo.txt -Pattern 'bundled: True')) { throw "CUDA headers were not found inside the packaged app" }
           if (-not (Select-String -Path gpuinfo.txt -Pattern '-m probe finished')) { throw "The app can't run Python helper modules" }
+
+      - name: Check an update can swap files while the app runs
+        run: |
+          Start-Process -FilePath dist\RocketLander-GPU\RocketLander-GPU.exe -ArgumentList '--swap-check','swap.txt' -Wait
+          Get-Content swap.txt
+          if (-not (Select-String -Path swap.txt -Pattern 'swap ok')) { throw "Swapping files in a running app failed" }
+          Get-ChildItem dist\RocketLander-GPU -Recurse -Filter *.rlold | Remove-Item
 
       - name: Patch-update packs and full zip
         run: |

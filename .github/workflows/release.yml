@@ -37,6 +37,7 @@ jobs:
         run: |
           python main.py --selftest
           python main.py --train-check 40
+          python main.py --evolve-check 30
 
       - name: Build exe
         run: >
@@ -84,6 +85,7 @@ jobs:
         run: |
           python main.py --selftest
           python main.py --train-check 40
+          python main.py --evolve-check 30
 
       - name: Build app, dmg and update zip
         run: |

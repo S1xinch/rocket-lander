@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,21 @@ import urllib.request
 from . import REPO, __version__
 
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
+
+
+def _ssl_context():
+    """Trust the system's certificates plus certifi's. A packaged app can't always find the system's
+    (every HTTPS call then fails), and antivirus or work networks may add their own to the system store."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+SSL = _ssl_context()
 IS_MAC = sys.platform == "darwin"
 ASSET = "RocketLander-mac.zip" if IS_MAC else "RocketLander.exe"
 
@@ -42,7 +58,7 @@ def check_latest(timeout=8):
     """Returns dict(version, url, notes, newer) or raises on network errors."""
     req = urllib.request.Request(API, headers={"User-Agent": "RocketLander-updater",
                                                "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL) as r:
         data = json.load(r)
     tag = data.get("tag_name", "0.0.0")
     url = None
@@ -80,7 +96,7 @@ def cleanup_old():
 
 def download(url, dest, progress=None):
     req = urllib.request.Request(url, headers={"User-Agent": "RocketLander-updater"})
-    with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+    with urllib.request.urlopen(req, timeout=30, context=SSL) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:

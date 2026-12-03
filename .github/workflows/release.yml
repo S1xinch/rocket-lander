@@ -140,6 +140,7 @@ jobs:
       - name: Build GPU edition
         run: |
           $extra = (python tools/gpu_collect_args.py) -split ' '
+          if ($extra -notcontains '--add-binary') { throw "No NVIDIA DLLs found to bundle" }
           pyinstaller --noconfirm --onedir --windowed --name RocketLander-GPU --icon assets/icon.ico --add-data "assets;assets" @extra main.py
 
       - name: Check the packaged app can load CuPy

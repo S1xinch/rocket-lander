@@ -157,7 +157,9 @@ class Agent:
                  "approx_kl": float(((ratio - 1) - xp.log(ratio)).mean())}
         return a_grads + c_grads + [d_logstd], stats
 
-    def update(self, batch, epochs=6, minibatch=1024, clip=0.2, max_grad=0.5, rng=None):
+    def update(self, batch, epochs=6, minibatch=1024, clip=0.2, max_grad=0.5, rng=None, target_kl=None):
+        """target_kl turns on a self-adjusting learning rate: up when the brain barely changed, down when it
+        changed a lot. That keeps learning steady whatever the batch size (many CPU processes or a GPU)."""
         rng = rng or np.random.default_rng()
         xp = self.xp
         obs, act, old_logp, adv, ret = (batch[k] for k in ("obs", "act", "logp", "adv", "ret"))
@@ -180,7 +182,13 @@ class Agent:
                     grads = [g * (max_grad / norm) for g in grads]
                 self.opt.step(self.all_params(), grads)
                 kls.append(stats["approx_kl"])
-            if np.mean(kls) > 0.03:     # the brain moved far enough this round; stop before it overshoots
+                if target_kl:
+                    kl = stats["approx_kl"]
+                    if kl > 2 * target_kl:
+                        self.opt.lr = max(self.opt.lr / 1.5, 1e-5)
+                    elif kl < target_kl / 2:
+                        self.opt.lr = min(self.opt.lr * 1.5, 3e-3)
+            if np.mean(kls) > (4 * target_kl if target_kl else 0.03):   # moved far enough; stop before overshooting
                 break
         xp.clip(self.log_std, -2.5, 0.5, out=self.log_std)
         return stats

@@ -67,7 +67,7 @@ pip install -r requirements.txt "cupy-cuda12x[ctk]"
 python main.py
 ```
 
-Then set **Settings > Train on** to **GPU** (or run `python train.py --device gpu`). It flies 1,024 rockets at once in short bursts. If CuPy or the card isn't usable it says why and trains on the CPU instead. The downloadable exe doesn't include GPU support yet.
+Then set **Settings > Train on** to **GPU** (or run `python train.py --device gpu`). It flies 512 rockets at once in 32-step bursts, with a learning rate that adjusts itself every round depending on how much the brain just changed. More rockets or shorter bursts sounded faster but made the brain learn far less from each step, so the rockets just hovered. If CuPy or the card isn't usable it says why and trains on the CPU instead. The downloadable exe doesn't include GPU support yet.
 
 ## Running from source
 

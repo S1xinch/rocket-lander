@@ -20,6 +20,10 @@ def numeric_check(agent, obs, act, old_logp, adv, ret, param, idx):
 def test_hand_written_gradients_match_numeric():
     rng = np.random.default_rng(0)
     agent = Agent(6, 2, hidden=(8, 8), seed=1)
+    # check the maths in float64: float32 is too coarse for finite differences
+    agent.actor.params = [p.astype(np.float64) for p in agent.actor.params]
+    agent.critic.params = [p.astype(np.float64) for p in agent.critic.params]
+    agent.log_std = agent.log_std.astype(np.float64)
     agent.actor.params[-2] += rng.normal(0, 0.3, agent.actor.params[-2].shape)
     obs = rng.normal(size=(16, 6))
     mu, _ = agent.actor.forward(obs)

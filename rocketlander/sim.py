@@ -63,19 +63,38 @@ class Level:
 class RouteMap:
     """Shortest route distance to the pad around obstacles (a cost-weighted distance field)."""
 
-    def __init__(self):
-        self.ny, self.nx = int(H / GRID), int(W / GRID)
+    def __init__(self, x0=0.0, width=W):
+        self.x0 = x0
+        self.ny, self.nx = int(H / GRID), int(width / GRID)
         ys = (np.arange(self.ny) + 0.5) * GRID
-        xs = (np.arange(self.nx) + 0.5) * GRID
+        xs = x0 + (np.arange(self.nx) + 0.5) * GRID
         self.cx, self.cy = np.meshgrid(xs, ys)
         self.dist = None
         self.key = None
+        self.cache = {}       # a moving pad keeps revisiting the same spots
 
     def build(self, level: Level, solids: np.ndarray):
         key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids[:-1].tobytes())  # last row is the pad
         if key == self.key:
             return
         self.key = key
+        if key in self.cache:
+            self.dist, self.dir = self.cache[key]
+            return
+        if level.pad_vx and len(solids) == 1:
+            # moving pad, no blocks: the map just slides with the pad, so cut it out of one wide map
+            nx = self.nx
+            tkey = (level.pad_top, level.pad_w)
+            if tkey not in self.cache:
+                wide = RouteMap(x0=-W, width=3 * W)
+                centred = Level(pad_x=W / 2, pad_top=level.pad_top, pad_w=level.pad_w)
+                wide.build(centred, np.array([centred.pad_rect()]))
+                self.cache[tkey] = wide
+            wide = self.cache[tkey]
+            s = int(round((round(level.pad_x * 2) / 2 - W / 2) / GRID))
+            self.dist = wide.dist[:, nx - s:2 * nx - s]
+            self.dir = wide.dir[:, nx - s:2 * nx - s]
+            return
         cost = np.ones((self.ny, self.nx))
         for x0, y0, x1, y1 in solids:
             near = ((self.cx > x0 - MARGIN_X) & (self.cx < x1 + MARGIN_X) &
@@ -89,7 +108,7 @@ class RouteMap:
         x1 = level.pad_x + level.pad_w / 2 - 0.4
         cols = np.where((self.cx[0] >= x0) & (self.cx[0] <= x1))[0]
         if len(cols) == 0:
-            cols = [min(max(int(level.pad_x / GRID), 0), self.nx - 1)]
+            cols = [min(max(int((level.pad_x - self.x0) / GRID), 0), self.nx - 1)]
         d[ty, cols] = 0.0
         ny, nx = self.ny, self.nx
         cp = np.pad(cost, 1, constant_values=1000.0)
@@ -128,6 +147,9 @@ class RouteMap:
         self.dir = np.stack([vx, vy], axis=-1)
         d[~np.isfinite(d)] = d[np.isfinite(d)].max() + 50
         self.dist = d
+        if len(self.cache) > 64:
+            self.cache.clear()
+        self.cache[key] = (self.dist, self.dir)
 
     def query(self, x, y):
         fx = min(max(x / GRID - 0.5, 0), self.nx - 1.001)

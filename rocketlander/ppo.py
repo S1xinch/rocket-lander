@@ -22,8 +22,8 @@ class MLP:
         self.params = []
         for i in range(len(sizes) - 1):
             scale = np.sqrt(2.0 / sizes[i]) if i < len(sizes) - 2 else out_scale
-            self.params.append(rng.normal(0, scale, (sizes[i], sizes[i + 1])).astype(np.float64))
-            self.params.append(np.zeros(sizes[i + 1]))
+            self.params.append(rng.normal(0, scale, (sizes[i], sizes[i + 1])).astype(np.float32))
+            self.params.append(np.zeros(sizes[i + 1], dtype=np.float32))
 
     def forward(self, x):
         acts = [x]
@@ -71,7 +71,7 @@ class Agent:
         rng = np.random.default_rng(seed)
         self.actor = MLP([obs_dim, *hidden, act_dim], rng, out_scale=0.01)
         self.critic = MLP([obs_dim, *hidden, 1], rng, out_scale=1.0)
-        self.log_std = np.full(act_dim, -0.5)
+        self.log_std = np.full(act_dim, -0.5, dtype=np.float32)
         self.lr = lr
         self.opt = Adam(self.all_params(), lr)
 
@@ -82,7 +82,7 @@ class Agent:
     def act(self, obs, rng):
         mu, _ = self.actor.forward(obs)
         std = np.exp(self.log_std)
-        a = mu + std * rng.standard_normal(mu.shape)
+        a = mu + std * rng.standard_normal(mu.shape, dtype=np.float32)
         return a, self.log_prob(a, mu), self.value(obs)
 
     def log_prob(self, a, mu):
@@ -105,7 +105,7 @@ class Agent:
         s2 = np.clip(ratio, 1 - clip, 1 + clip) * adv
         pi_loss = -np.minimum(s1, s2).mean()
         # gradient of the clipped objective w.r.t. logp: only where the unclipped term is the minimum
-        use = (s1 <= s2).astype(np.float64)
+        use = (s1 <= s2).astype(np.float32)
         d_logp = -(use * adv * ratio) / B
         z = (act - mu) / std
         d_mu = d_logp[:, None] * z / std
@@ -122,7 +122,7 @@ class Agent:
                  "approx_kl": float(((ratio - 1) - np.log(ratio)).mean())}
         return a_grads + c_grads + [d_logstd], stats
 
-    def update(self, batch, epochs=8, minibatch=512, clip=0.2, max_grad=0.5, rng=None):
+    def update(self, batch, epochs=6, minibatch=1024, clip=0.2, max_grad=0.5, rng=None):
         rng = rng or np.random.default_rng()
         obs, act, old_logp, adv, ret = (batch[k] for k in ("obs", "act", "logp", "adv", "ret"))
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)

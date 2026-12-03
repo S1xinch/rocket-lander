@@ -24,6 +24,7 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 - **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 8 levels.
 - **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
 - **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. Changes apply while the rocket is mid-flight.
+- **Brain**: a live map of the rocket's neural network. The 48 sensor inputs are on the left, two layers of 128 neurons in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
 - **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
 
 ## How the rocket sees things
@@ -42,7 +43,7 @@ It gets rewarded for getting closer to the pad along the route, for slowing down
 
 Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
 
-Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. That way the exe doesn't need PyTorch and stays around 37 MB.
+Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. That way the exe doesn't need PyTorch and stays around 37 MB.
 
 | Level | What changes |
 |---|---|
@@ -85,9 +86,11 @@ The build stops if the tag doesn't match `__version__`, so the app can't end up 
 ```
 main.py                  starts the app
 train.py                 training from the command line
-rocketlander/sim.py      physics, sensors, route map, rewards
+rocketlander/sim.py      physics, sensors, route map, rewards (one rocket, used by the app)
+rocketlander/batch.py    the same rules for many rockets at once, used for training
 rocketlander/levels.py   random level generators
 rocketlander/app.py      the pygame app
+rocketlander/brainview.py the Brain tab
 rocketlander/updater.py  release check and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
 rocketlander/trainer.py  worker processes, curriculum, saving

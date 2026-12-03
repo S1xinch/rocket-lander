@@ -1,117 +1,93 @@
 # Rocket Lander
 
-A 2D rocket that teaches itself to land on a pad using reinforcement learning,
-trained on your own PC. It starts out knowing nothing and crashing every time.
-Press **Start training** and watch it get better. Once it has learned, move the
-pad, add holes and obstacles, turn on wind, and it works out a new way down.
+A little 2D rocket that learns to land on a pad by itself. You train it on your own PC: it starts out knowing nothing and crashes constantly, then slowly figures it out. Once it's learned, you can move the pad, add holes and blocks, turn on wind, and it finds a new way down.
 
-Inspired by pre_alpha_'s "AI Rocket Tries 5,000 Landings" videos.
+I got the idea from pre_alpha_'s "AI Rocket Tries 5,000 Landings" videos and wanted my own version I could mess with.
 
 ## Download
 
-Grab `RocketLander.exe` from the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest)
-and run it. No install needed.
+Get `RocketLander.exe` from the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest) and run it. There's nothing to install.
 
-Windows may show a "Windows protected your PC" box the first time, because the
-exe isn't code-signed. Click **More info**, then **Run anyway**.
+The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
 ### Updates
 
-The app checks this repo's latest release when it opens (and from
-**Settings > Check for updates now**). If there's a newer version it offers
-**Install and restart**: it downloads the new exe, swaps it in place of the old
-one and reopens. Your shortcut keeps working and nothing needs reinstalling.
-Turn on **Install updates automatically** in Settings to skip the prompt.
+When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It downloads the new exe, swaps it in place of the old one and reopens, so shortcuts keep working and you never reinstall. Turn on **Install updates automatically** in Settings if you don't want to be asked.
 
-Settings are saved in `%APPDATA%\RocketLander\settings.json` and training progress
-in `%APPDATA%\RocketLander\brain\`. Updating the app never touches your trained brain.
+Settings live in `%APPDATA%\RocketLander\settings.json`. Training progress lives in `%APPDATA%\RocketLander\brain\`. Updates never touch the brain folder.
 
-## Screens
+## What's in the app
 
-- **Train**: start and stop training. The rockets on screen fly with the latest brain while it learns,
-  with the attempt counter, landings, the unlocked level and the landing rate on each level.
-  Training uses several CPU processes in the background (set how many in Settings). Progress saves as
-  it goes, so you can stop, close the app and carry on later. **Reset brain** wipes it back to nothing.
-- **Watch**: several rockets fly the same random layout at once. Pick any of the 8 levels.
-- **Training Replay**: plays back your own run from the snapshots saved every 100,000 steps, so you
-  can watch it go from crashing every time to landing, like the video.
-- **Sandbox**: drag the pad, draw blocks, drag blocks around, right-click to delete, change wind,
-  pad width and pad speed. Edits apply while the rocket is flying.
-- **Settings**: update options, number of rockets, simulation speed, trails, sensor rays.
+- **Train**: start and stop training. The rockets on screen fly with whatever the brain knows right now, so you watch it improve live. The side panel shows attempts, landings, which level it's unlocked and the landing rate on each level. Training runs in background processes (you pick how many in Settings) and saves as it goes, so you can close the app and pick up later. **Reset brain** wipes it back to nothing.
+- **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 8 levels.
+- **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
+- **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. Changes apply while the rocket is mid-flight.
+- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
 
-## How the AI sees the world
+## How the rocket sees things
 
-Every step the rocket gets 48 numbers:
+Every step it gets 48 numbers:
 
-- its speed, tilt, spin and position in the world, plus the wind
-- where the pad is relative to it, how wide it is and how fast it's moving
-- a "route arrow": the direction of the shortest path to the pad around obstacles, and how far
-  that path is (worked out from a distance map of the level)
-- 16 distance sensors pointing out in a circle
-- the position and size of the 4 nearest obstacles
+- its speed, tilt, spin, position, and the wind
+- where the pad is compared to it, how wide it is and how fast it's moving
+- a route arrow pointing along the shortest path to the pad around obstacles, plus how long that path is
+- 16 distance sensors in a circle
+- the position and size of the 4 closest blocks
 
-It controls two things: engine throttle and engine angle.
+It controls two things: how hard the engine pushes and which way the engine points.
 
-Rewards: getting closer along the route, slowing down and staying upright near the pad,
-a big bonus for a soft upright touchdown with both legs on the pad, a penalty for crashing,
-and a small cost for fuel. Measuring "closer" along the route instead of in a straight line is
-what stops it from getting stuck pushing against the ceiling above the pad.
+It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down gently with both legs on the pad. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little.
 
-Training uses PPO (Proximal Policy Optimization) with a curriculum: it only unlocks the next level
-once it lands 70% of the time on the current one (60% from level 5 up, since those are harder). PPO is written in plain numpy in
-`rocketlander/ppo.py`, with the backprop done by hand, so the exe doesn't need PyTorch and stays small.
+Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
+
+Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. That way the exe doesn't need PyTorch and stays around 37 MB.
 
 | Level | What changes |
 |---|---|
-| 1 Easy Pad | wide pad close below |
-| 2 Pad Anywhere | pad and start position anywhere |
+| 1 Easy Pad | wide pad close underneath |
+| 2 Pad Anywhere | pad and start spot anywhere |
 | 3 Narrow Pad | pad about 2 m wide |
 | 4 Wind | steady sideways wind |
 | 5 Obstacles | 1 to 3 random blocks |
-| 6 Through the Gap | full-width barrier with one hole |
-| 7 Moving Pad | pad slides back and forth |
-| 8 Everything | all of the above mixed |
+| 6 Through the Gap | a barrier across the whole level with one hole |
+| 7 Moving Pad | the pad slides back and forth |
+| 8 Everything | all of it mixed together |
 
-## Run from source
+## Running from source
 
 ```
 pip install -r requirements.txt
 python main.py
 ```
 
-## Train from the command line
+## Training without the window
 
-Same training as the app, without the window. It uses the same brain folder, so the app
-picks up whatever you train here.
+`train.py` does the same training as the app's Train screen. It uses the same brain folder, so the app sees whatever you train here.
 
 ```
 python train.py                 # Ctrl+C to stop, progress is saved
-python train.py --workers 6     # CPU processes flying rockets
-python train.py --reset         # start again from nothing
+python train.py --workers 6     # how many processes fly rockets
+python train.py --reset         # start over from nothing
 ```
 
-## Releasing a new version
+## Putting out a new version
 
-1. Change `__version__` in `rocketlander/__init__.py`, for example to `0.2.0`, commit and push.
-2. On GitHub go to **Releases > Draft a new release**, type the tag `v0.2.0` (choose
-   "Create new tag on publish"), add a title and notes, and click **Publish release**.
-   Or from a terminal: `gh release create v0.2.0 --generate-notes`
-3. GitHub Actions builds `RocketLander.exe` on Windows (about 3 minutes) and attaches it to that
-   release. Everyone's app picks it up next time it opens.
+1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`), commit and push.
+2. On GitHub go to **Releases > Draft a new release**, type `v0.2.0` as the tag, pick "Create new tag on publish", and hit **Publish release**. From a terminal, `gh release create v0.2.0 --generate-notes` does the same.
+3. GitHub Actions builds `RocketLander.exe` on Windows (takes a few minutes) and attaches it to the release. Everyone's app picks it up next time it opens.
 
-The build refuses to publish if the tag doesn't match `__version__`, so the app never offers
-an "update" to the version it's already on.
+The build stops if the tag doesn't match `__version__`, so the app can't end up offering an "update" to the version you're already on.
 
-## Project layout
+## Where things are
 
 ```
-main.py                  app entry point
-train.py                 command-line training
+main.py                  starts the app
+train.py                 training from the command line
 rocketlander/sim.py      physics, sensors, route map, rewards
 rocketlander/levels.py   random level generators
-rocketlander/app.py      pygame app
-rocketlander/updater.py  GitHub release check and in-place exe swap
+rocketlander/app.py      the pygame app
+rocketlander/updater.py  release check and swapping the exe
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
-rocketlander/trainer.py  worker processes, curriculum, saving, the app's background trainer
+rocketlander/trainer.py  worker processes, curriculum, saving
 rocketlander/policy.py   runs a saved brain
 ```

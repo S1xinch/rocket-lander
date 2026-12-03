@@ -95,6 +95,11 @@ class RouteMap:
             self.dist = wide.dist[:, nx - s:2 * nx - s]
             self.dir = wide.dir[:, nx - s:2 * nx - s]
             return
+        pad_x = level.pad_x
+        if level.pad_vx:   # moving pad: build for its half-metre slot so every rocket in that slot gets the same map
+            pad_x = key[0]
+            solids = solids.copy()
+            solids[-1, [0, 2]] = pad_x - level.pad_w / 2, pad_x + level.pad_w / 2
         cost = np.ones((self.ny, self.nx))
         for x0, y0, x1, y1 in solids:
             near = ((self.cx > x0 - MARGIN_X) & (self.cx < x1 + MARGIN_X) &
@@ -104,11 +109,11 @@ class RouteMap:
             cost[inside] = 1000.0
         d = np.full((self.ny, self.nx), np.inf)
         ty = min(int((level.pad_top + LAND_HEIGHT) / GRID), self.ny - 1)
-        x0 = level.pad_x - level.pad_w / 2 + 0.4
-        x1 = level.pad_x + level.pad_w / 2 - 0.4
+        x0 = pad_x - level.pad_w / 2 + 0.4
+        x1 = pad_x + level.pad_w / 2 - 0.4
         cols = np.where((self.cx[0] >= x0) & (self.cx[0] <= x1))[0]
         if len(cols) == 0:
-            cols = [min(max(int((level.pad_x - self.x0) / GRID), 0), self.nx - 1)]
+            cols = [min(max(int((pad_x - self.x0) / GRID), 0), self.nx - 1)]
         d[ty, cols] = 0.0
         ny, nx = self.ny, self.nx
         cp = np.pad(cost, 1, constant_values=1000.0)
@@ -147,7 +152,7 @@ class RouteMap:
         self.dir = np.stack([vx, vy], axis=-1)
         d[~np.isfinite(d)] = d[np.isfinite(d)].max() + 50
         self.dist = d
-        if len(self.cache) > 64:
+        if len(self.cache) > 16:
             self.cache.clear()
         self.cache[key] = (self.dist, self.dir)
 

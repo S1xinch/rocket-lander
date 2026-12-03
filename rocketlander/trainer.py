@@ -6,6 +6,7 @@ Everything is saved in a "brain" folder so training can stop and carry on later.
 from __future__ import annotations
 
 import collections
+import copy
 import glob
 import json
 import multiprocessing as mp
@@ -14,16 +15,18 @@ import time
 
 import numpy as np
 
-from .levels import LEVEL_NAMES, make_level
+from .levels import LEVEL_NAMES, make_level, respawn
 from .ppo import GAMMA, Agent, gae
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
-from .sim import OBS_DIM
+from .sim import OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
 PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6}
 PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
+POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
+POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
 
 
@@ -36,6 +39,7 @@ class EnvSet:
         self.max_level = 1
         self.sim = BatchSim(n)
         self.levels = [0] * n
+        self.pool = collections.defaultdict(list)    # level -> [(layout, route map)]
         for i in range(n):
             self.reset_one(i)
 
@@ -45,8 +49,21 @@ class EnvSet:
         return int(self.rng.integers(1, self.max_level + 1))
 
     def reset_one(self, i):
+        """New episode for rocket i. Layouts come from a pool so their route maps (the slow part) get reused;
+        each reuse gets a fresh start position, and the pool slowly refreshes so variety keeps growing."""
         n = self.pick()
-        self.sim.set_level(i, make_level(n, self.rng))
+        pool = self.pool[n]
+        if len(pool) < POOL_SIZE or self.rng.random() < POOL_REFRESH:
+            entry = (make_level(n, self.rng), RouteMap())
+            if len(pool) < POOL_SIZE:
+                pool.append(entry)
+            else:
+                pool[int(self.rng.integers(len(pool)))] = entry
+        else:
+            entry = pool[int(self.rng.integers(len(pool)))]
+        layout, route = entry
+        lv = respawn(copy.deepcopy(layout), n, self.rng)
+        self.sim.set_level(i, lv, route)
         self.levels[i] = n
 
     def rollout(self, agent, n_steps):
@@ -103,7 +120,7 @@ class Trainer:
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
         if n_workers is None:
-            n_workers = max(1, min((os.cpu_count() or 2) - 1, 6))
+            n_workers = max(1, min((os.cpu_count() or 2) - 1, 32))
         self.n_workers = n_workers
         self.envs_per_worker = envs_per_worker
         self.seed = seed if seed is not None else int(time.time()) % 100000
@@ -117,6 +134,7 @@ class Trainer:
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)
         self.workers = []
+        self.pending = False
         self.local_envs = None
         self.sps = 0.0
 
@@ -163,6 +181,14 @@ class Trainer:
             self.workers.append((p, a))
 
     def stop_workers(self):
+        if self.pending:      # collect the batch still in flight so workers aren't stuck sending it
+            for _, conn in self.workers:
+                try:
+                    if conn.poll(10):
+                        conn.recv()
+                except (EOFError, OSError):
+                    pass
+            self.pending = False
         for p, conn in self.workers:
             try:
                 conn.send(None)
@@ -180,17 +206,23 @@ class Trainer:
             self.local_envs.max_level = level
             batch, eps = self.local_envs.rollout(self.agent, ROLLOUT_STEPS)
             return batch, eps
-        n_steps = ROLLOUT_STEPS
-        params = [p.copy() for p in self.agent.all_params()]
-        for _, conn in self.workers:
-            conn.send((params, level, n_steps))
+        # workers fly the next batch while the learner studies this one (one update behind, which PPO handles)
+        if not self.pending:
+            self.request(level)
         parts, eps = [], []
         for _, conn in self.workers:
             b, e = conn.recv()
             parts.append(b)
             eps += e
         batch = {k: np.concatenate([b[k] for b in parts]) for k in parts[0]}
+        self.request(level)
         return batch, eps
+
+    def request(self, level):
+        params = [p.copy() for p in self.agent.all_params()]
+        for _, conn in self.workers:
+            conn.send((params, level, ROLLOUT_STEPS))
+        self.pending = True
 
     # ---- one round: fly, learn, maybe level up
     def iterate(self):

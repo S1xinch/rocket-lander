@@ -6,15 +6,17 @@ I got the idea from pre_alpha_'s "AI Rocket Tries 5,000 Landings" videos and wan
 
 ## Download
 
-Get `RocketLander.exe` from the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest) and run it. There's nothing to install.
+Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest).
 
-The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
+**Windows:** get `RocketLander.exe` and run it. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
+
+**Mac (M1 or newer):** get `RocketLander.dmg`, open it and drag Rocket Lander into Applications. It isn't signed with an Apple developer account, so the first time macOS will say it can't check the app. Close that, go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
 
 ### Updates
 
-When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It downloads the new exe, swaps it in place of the old one and reopens, so shortcuts keep working and you never reinstall. Turn on **Install updates automatically** in Settings if you don't want to be asked.
+When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It downloads the new version, swaps it in place of the old one and reopens, so shortcuts keep working and you never reinstall. Turn on **Install updates automatically** in Settings if you don't want to be asked.
 
-Settings live in `%APPDATA%\RocketLander\settings.json`. Training progress lives in `%APPDATA%\RocketLander\brain\`. Updates never touch the brain folder.
+Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.config/RocketLander/settings.json` on Mac. Training progress sits next to it in a `brain` folder. Updates never touch the brain folder.
 
 ## What's in the app
 
@@ -74,7 +76,7 @@ python train.py --reset         # start over from nothing
 
 1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`), commit and push.
 2. On GitHub go to **Releases > Draft a new release**, type `v0.2.0` as the tag, pick "Create new tag on publish", and hit **Publish release**. From a terminal, `gh release create v0.2.0 --generate-notes` does the same.
-3. GitHub Actions builds `RocketLander.exe` on Windows (takes a few minutes) and attaches it to the release. Everyone's app picks it up next time it opens.
+3. GitHub Actions builds `RocketLander.exe` on Windows and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
 
 The build stops if the tag doesn't match `__version__`, so the app can't end up offering an "update" to the version you're already on.
 
@@ -86,7 +88,7 @@ train.py                 training from the command line
 rocketlander/sim.py      physics, sensors, route map, rewards
 rocketlander/levels.py   random level generators
 rocketlander/app.py      the pygame app
-rocketlander/updater.py  release check and swapping the exe
+rocketlander/updater.py  release check and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
 rocketlander/trainer.py  worker processes, curriculum, saving
 rocketlander/policy.py   runs a saved brain

@@ -39,24 +39,50 @@ jobs:
           python main.py --train-check 40
           python main.py --evolve-check 30
 
-      - name: Build exe
+      - name: Build one-file exe (only so 0.5.x installs can update; it moves itself to the folder app)
         run: >
-          pyinstaller --onefile --windowed --name RocketLander
+          pyinstaller --noconfirm --onefile --windowed --name RocketLander
+          --workpath build/onefile
           --icon assets/icon.ico
           --add-data "assets;assets"
           main.py
+
+      - name: Build folder app
+        run: >
+          pyinstaller --noconfirm --onedir --windowed --name RocketLander
+          --workpath build/onedir --distpath dist/folder
+          --icon assets/icon.ico
+          --add-data "assets;assets"
+          main.py
+
+      - name: Check the folder app starts
+        run: |
+          Start-Process -FilePath dist\folder\RocketLander\RocketLander.exe -ArgumentList '--gpu-info','info.txt' -Wait
+          Get-Content info.txt
+          if (-not (Select-String -Path info.txt -Pattern 'frozen: True')) { throw "The folder app did not start" }
+
+      - name: Patch-update packs and full zip
+        run: |
+          python tools/make_update_packs.py dist/folder/RocketLander win RocketLander.exe "$(python -c 'import rocketlander; print(rocketlander.__version__)')" dist/update
+          Compress-Archive -Path dist\folder\RocketLander -DestinationPath dist\RocketLander-windows.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: RocketLander
-          path: dist/RocketLander.exe
+          path: |
+            dist/RocketLander.exe
+            dist/RocketLander-windows.zip
+            dist/update/*
 
       - name: Publish release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/RocketLander.exe
+          files: |
+            dist/RocketLander.exe
+            dist/RocketLander-windows.zip
+            dist/update/*
 
   mac-app:
     runs-on: macos-latest   # Apple Silicon runner, so the app is for M1 and newer Macs
@@ -154,17 +180,23 @@ jobs:
           if (-not (Select-String -Path gpuinfo.txt -Pattern 'bundled: True')) { throw "CUDA headers were not found inside the packaged app" }
           if (-not (Select-String -Path gpuinfo.txt -Pattern '-m probe finished')) { throw "The app can't run Python helper modules" }
 
-      - name: Zip
-        run: Compress-Archive -Path dist\RocketLander-GPU -DestinationPath dist\RocketLander-GPU-windows.zip
+      - name: Patch-update packs and full zip
+        run: |
+          python tools/make_update_packs.py dist/RocketLander-GPU gpu RocketLander-GPU.exe "$(python -c 'import rocketlander; print(rocketlander.__version__)')" dist/update
+          Compress-Archive -Path dist\RocketLander-GPU -DestinationPath dist\RocketLander-GPU-windows.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: RocketLander-GPU-windows
-          path: dist/RocketLander-GPU-windows.zip
+          path: |
+            dist/RocketLander-GPU-windows.zip
+            dist/update/*
 
       - name: Publish release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/RocketLander-GPU-windows.zip
+          files: |
+            dist/RocketLander-GPU-windows.zip
+            dist/update/*

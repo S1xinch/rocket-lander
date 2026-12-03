@@ -14,6 +14,7 @@ import math
 import multiprocessing as mp
 import os
 import queue
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -138,6 +139,7 @@ class App:
         self.update_status = ""
         self.update_dismissed = False
         self.update_progress = None
+        self.log_status = ""
 
         self.watch_level_n = 6
         self.replay_level_n = 6
@@ -548,8 +550,8 @@ class App:
 
     def install_update(self):
         info = self.update_info
-        if not info or not info.get("url"):
-            self.update_status = "This release has no exe attached yet."
+        if not info or not (info.get("url") or info.get("assets", {}).get(f"manifest-{updater.edition()}.json")):
+            self.update_status = "This release has no download for this edition yet."
             return
         if not updater.is_frozen():
             self.update_status = "Running from source: use 'git pull' to update."
@@ -559,12 +561,57 @@ class App:
         def work():
             try:
                 self.update_status = "Downloading update..."
-                updater.install(info["url"], progress=lambda p: setattr(self, "update_progress", p))
+                updater.install(info, progress=lambda p: setattr(self, "update_progress", p),
+                                status=lambda m: setattr(self, "update_status", m))
             except Exception as e:
                 self.update_status = f"Update failed: {e}"
                 self.update_progress = None
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ error log
+    def error_log_path(self):
+        return os.path.join(settings.app_dir(), "error.log")
+
+    def read_error_log(self):
+        try:
+            with open(self.error_log_path(), errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def open_error_log(self):
+        path = self.error_log_path()
+        if not self.read_error_log().strip():
+            self.log_status = "No errors logged. Nice."
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+            self.log_status = f"Opened {path}"
+        except Exception as e:
+            self.log_status = f"Couldn't open the log ({e}). It's at {path}"
+
+    def copy_error_log(self):
+        text = self.read_error_log()
+        if not text.strip():
+            self.log_status = "No errors logged. Nice."
+            return
+        text = text[-60000:]   # the latest errors are the useful ones
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["clip"], input=text.encode("utf-16"), check=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            elif sys.platform == "darwin":
+                subprocess.run(["pbcopy"], input=text.encode(), check=True)
+            else:
+                pygame.scrap.init()
+                pygame.scrap.put(pygame.SCRAP_TEXT, text.encode())
+            self.log_status = f"Copied the error log ({len(text.splitlines())} lines). Paste it into the chat."
+        except Exception as e:
+            self.log_status = f"Couldn't copy the log ({e}). It's at {self.error_log_path()}"
 
     # ------------------------------------------------------------ drawing
     def _make_stripes(self):
@@ -788,6 +835,9 @@ class App:
             if self.update_info:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
                                    self.install_update))
+            y = WIN_H - 104
+            btns.append(Button((x0, y, bw // 2 - 4, 32), "Open error log", self.open_error_log))
+            btns.append(Button((x0 + bw // 2 + 4, y, bw // 2 - 4, 32), "Copy error log", self.copy_error_log))
         return btns
 
     def draw_panel(self, mouse):
@@ -921,6 +971,8 @@ class App:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
                 self.text(chunk, (x0, TOP_H + 560 + i * 20), color=MUTED)
+            for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
+                self.text(chunk, (x0, WIN_H - 64 + i * 18), color=MUTED)
         for b in self.buttons:
             b.draw(scr, self.f_small, mouse)
 

@@ -23,15 +23,17 @@ def main():
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--steps", type=int, default=0, help="stop after this many total steps (0 = forever)")
     ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--device", choices=["cpu", "gpu"], default="cpu", help="gpu = NVIDIA GPU via CuPy")
     args = ap.parse_args()
     if args.reset:
         reset_brain(args.brain)
-    tr = Trainer(args.brain, n_workers=args.workers)
+    tr = Trainer(args.brain, n_workers=args.workers, device=args.device)
     try:
         tr.start_workers()
     except RuntimeError as e:
         raise SystemExit(str(e))
-    print(f"Brain: {os.path.abspath(args.brain)}  workers: {tr.n_workers}")
+    where = "NVIDIA GPU" if tr.device == "gpu" else f"{tr.n_workers} CPU processes"
+    print(f"Brain: {os.path.abspath(args.brain)}  training on: {where}")
     t0 = time.time()
     try:
         while not args.steps or tr.progress["timesteps"] < args.steps:

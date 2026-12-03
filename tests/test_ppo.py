@@ -2,13 +2,15 @@ import numpy as np
 
 from rocketlander.ppo import Agent
 
+CAPS_ARGS = {}
+
 
 def numeric_check(agent, obs, act, old_logp, adv, ret, param, idx):
     eps = 1e-6
     orig = param[idx]
     def total():
-        g, s = agent.losses_and_grads(obs, act, old_logp, adv, ret)
-        return s["pi_loss"] + 0.5 * s["v_loss"]
+        g, s = agent.losses_and_grads(obs, act, old_logp, adv, ret, **CAPS_ARGS)
+        return s["pi_loss"] + 0.5 * s["v_loss"] + s["caps_time"] + s["caps_space"]
     param[idx] = orig + eps
     up = total()
     param[idx] = orig - eps
@@ -31,7 +33,9 @@ def test_hand_written_gradients_match_numeric():
     old_logp = agent.log_prob(act, mu) + rng.normal(0, 0.05, 16)   # small ratio changes, inside clip
     adv = rng.normal(size=16)
     ret = rng.normal(size=16)
-    grads, _ = agent.losses_and_grads(obs, act, old_logp, adv, ret)
+    CAPS_ARGS.update(obs_next=rng.normal(size=(16, 6)), has_next=(rng.random(16) > 0.2).astype(float),
+                     noise=rng.normal(0, 0.05, (16, 6)))
+    grads, _ = agent.losses_and_grads(obs, act, old_logp, adv, ret, **CAPS_ARGS)
     params = agent.all_params()
     for k in [0, 1, 4, 5, 6, 9, len(params) - 1]:
         p = params[k]

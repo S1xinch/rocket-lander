@@ -33,6 +33,13 @@ GRID = 0.5
 MARGIN_X, MARGIN_Y = 0.8, 1.2
 
 SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
+SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, level and without drifting
+
+
+def softness(vy, vx_rel, angle):
+    """0 at the edge of what counts as a landing, 1 for a perfect feather-light touchdown."""
+    return (0.6 * (1 - abs(vy) / SAFE_VY) + 0.2 * (1 - abs(vx_rel) / SAFE_VX)
+            + 0.2 * (1 - abs(angle) / SAFE_ANGLE))
 
 OBS_DIM = 8 + 5 + 3 + N_RAYS + 4 * K_OBS
 
@@ -257,7 +264,7 @@ class Rocket:
         self._check_contacts()
         if self.done:
             if self.result == "landed":
-                reward += 100.0 + 20.0 * (1 - abs(self.x - lv.pad_x) / (lv.pad_w / 2))
+                reward += 100.0 + 20.0 * (1 - abs(self.x - lv.pad_x) / (lv.pad_w / 2)) + self.soft_bonus
             else:
                 reward -= 80.0
             return reward
@@ -310,6 +317,7 @@ class Rocket:
         self.done = True
         self.result = "landed" if (legs_on and only_legs and soft) else "crashed"
         if self.result == "landed":
+            self.soft_bonus = SOFT_BONUS * softness(self.vy, self.vx - lv.pad_vx, self.a)
             self.y = lv.pad_top + LAND_HEIGHT
             self.vx = self.vy = self.w = 0.0
             self.a = 0.0

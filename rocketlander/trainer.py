@@ -17,6 +17,7 @@ import numpy as np
 
 from .levels import LEVEL_NAMES, make_level, respawn
 from .ppo import GAMMA, Agent, gae
+from .backend import get_xp, gpu_status, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .sim import OBS_DIM, RouteMap
 
@@ -25,6 +26,9 @@ PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6}
 PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
+BATCH_TARGET = 8192       # steps per learning round, whatever the number of processes (bigger rounds learn slower)
+GPU_ENVS = 1024           # NVIDIA GPU mode: many rockets at once...
+GPU_ROLLOUT_STEPS = 16    # ...in short bursts, so a learning round stays ~16k steps
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
@@ -34,10 +38,11 @@ CKPT_EVERY = 100_000
 class EnvSet:
     """A batch of rockets in random levels, all stepped at once (see batch.py)."""
 
-    def __init__(self, n, seed):
+    def __init__(self, n, seed, xp=np):
         self.rng = np.random.default_rng(seed)
         self.max_level = 1
-        self.sim = BatchSim(n)
+        self.xp = xp
+        self.sim = BatchSim(n, xp)
         self.levels = [0] * n
         self.pool = collections.defaultdict(list)    # level -> [(layout, route map)]
         for i in range(n):
@@ -67,13 +72,10 @@ class EnvSet:
         self.levels[i] = n
 
     def rollout(self, agent, n_steps):
-        E = self.sim.n
-        obs_buf = np.zeros((n_steps, E, OBS_DIM), dtype=np.float32)
-        act_buf = np.zeros((n_steps, E, 2), dtype=np.float32)
-        logp_buf = np.zeros((n_steps, E), dtype=np.float32)
-        val_buf = np.zeros((n_steps, E), dtype=np.float32)
-        rew_buf = np.zeros((n_steps, E), dtype=np.float32)
-        done_buf = np.zeros((n_steps, E), dtype=np.float32)
+        E, xp = self.sim.n, self.xp
+        z = lambda *shape: xp.zeros((n_steps, E) + shape, dtype=np.float32)
+        obs_buf, next_buf, act_buf = z(OBS_DIM), z(OBS_DIM), z(2)
+        logp_buf, val_buf, rew_buf, done_buf = z(), z(), z(), z()
         episodes = []
         obs = self.sim.observe()
         for t in range(n_steps):
@@ -81,22 +83,25 @@ class EnvSet:
             obs_buf[t], act_buf[t], logp_buf[t], val_buf[t] = obs, a, logp, v
             rew, res = self.sim.step(a)
             obs = self.sim.observe()
-            ended = np.nonzero(res)[0]
+            res_h = to_host(res)
+            ended = np.nonzero(res_h)[0]
             if len(ended):
                 timeout = res == TIMEOUT          # out of time isn't the end of the world: count what would come next
-                if timeout.any():
+                if (res_h == TIMEOUT).any():
                     rew[timeout] += GAMMA * agent.value(obs[timeout])
                 for i in ended:
-                    episodes.append((self.levels[i], RESULT_NAMES[res[i]]))
+                    episodes.append((self.levels[i], RESULT_NAMES[int(res_h[i])]))
                     self.reset_one(i)
-                done_buf[t, ended] = 1.0
+                done_buf[t, xp.asarray(ended)] = 1.0
                 obs = self.sim.observe()
             rew_buf[t] = rew
+            next_buf[t] = obs          # for the smoothness penalty; ignored where an episode ended
         last_v = agent.value(obs)
         adv, ret = gae(rew_buf, val_buf, done_buf, last_v)
         flat = lambda x: x.reshape(n_steps * E, *x.shape[2:])
         return {"obs": flat(obs_buf), "act": flat(act_buf), "logp": flat(logp_buf),
-                "adv": flat(adv), "ret": flat(ret)}, episodes
+                "adv": flat(adv), "ret": flat(ret), "obs_next": flat(next_buf),
+                "has_next": flat(1.0 - done_buf)}, episodes
 
 
 def _worker(conn, n_envs, seed):
@@ -115,16 +120,24 @@ def _worker(conn, n_envs, seed):
 
 # ---------------------------------------------------------------- learner
 class Trainer:
-    def __init__(self, brain_dir, n_workers=None, envs_per_worker=32, seed=None, log=print):
+    def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu"):
         self.brain = brain_dir
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
+        if device == "gpu" and not gpu_status()[0]:
+            log(f"GPU not available ({gpu_status()[1]}) - using the CPU instead.")
+            device = "cpu"
+        self.device = device
+        self.xp = get_xp(device)
+        if device == "gpu":
+            n_workers = 1          # one process drives the GPU
         if n_workers is None:
             n_workers = max(1, min((os.cpu_count() or 2) - 1, 32))
         self.n_workers = n_workers
-        self.envs_per_worker = envs_per_worker
+        # split one fixed-size learning round across the processes instead of growing it with them
+        self.envs_per_worker = envs_per_worker or max(2, -(-BATCH_TARGET // (n_workers * ROLLOUT_STEPS)))
         self.seed = seed if seed is not None else int(time.time()) % 100000
-        self.agent = Agent(OBS_DIM, 2, seed=self.seed)
+        self.agent = Agent(OBS_DIM, 2, seed=self.seed, xp=self.xp)
         self.progress = {"timesteps": 0, "episodes": 0, "landings": 0, "level": 1,
                          "updates": 0, "hist": {}, "next_ckpt": 0}
         self.lock = None
@@ -134,7 +147,6 @@ class Trainer:
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)
         self.workers = []
-        self.pending = False
         self.local_envs = None
         self.sps = 0.0
 
@@ -170,6 +182,9 @@ class Trainer:
         self.lock = take_lock(self.brain)
         if self.lock is None:
             raise RuntimeError("This brain is already being trained by another window or train.py.")
+        if self.device == "gpu":
+            self.local_envs = EnvSet(GPU_ENVS, self.seed, self.xp)
+            return
         if self.n_workers <= 1:
             self.local_envs = EnvSet(LOCAL_ENVS, self.seed)
             return
@@ -181,14 +196,6 @@ class Trainer:
             self.workers.append((p, a))
 
     def stop_workers(self):
-        if self.pending:      # collect the batch still in flight so workers aren't stuck sending it
-            for _, conn in self.workers:
-                try:
-                    if conn.poll(10):
-                        conn.recv()
-                except (EOFError, OSError):
-                    pass
-            self.pending = False
         for p, conn in self.workers:
             try:
                 conn.send(None)
@@ -204,25 +211,19 @@ class Trainer:
         level = self.progress["level"]
         if not self.workers:
             self.local_envs.max_level = level
-            batch, eps = self.local_envs.rollout(self.agent, ROLLOUT_STEPS)
+            steps = GPU_ROLLOUT_STEPS if self.device == "gpu" else ROLLOUT_STEPS
+            batch, eps = self.local_envs.rollout(self.agent, steps)
             return batch, eps
-        # workers fly the next batch while the learner studies this one (one update behind, which PPO handles)
-        if not self.pending:
-            self.request(level)
+        params = [p.copy() for p in self.agent.all_params()]
+        for _, conn in self.workers:
+            conn.send((params, level, ROLLOUT_STEPS))
         parts, eps = [], []
         for _, conn in self.workers:
             b, e = conn.recv()
             parts.append(b)
             eps += e
         batch = {k: np.concatenate([b[k] for b in parts]) for k in parts[0]}
-        self.request(level)
         return batch, eps
-
-    def request(self, level):
-        params = [p.copy() for p in self.agent.all_params()]
-        for _, conn in self.workers:
-            conn.send((params, level, ROLLOUT_STEPS))
-        self.pending = True
 
     # ---- one round: fly, learn, maybe level up
     def iterate(self):
@@ -236,7 +237,14 @@ class Trainer:
             p["landings"] += ok
         # learning rate eases from 3e-4 to 1e-4 over the first 30M steps, then stays put
         self.agent.opt.lr = 3e-4 - 2e-4 * min(1.0, p["timesteps"] / 30e6)
-        stats = self.agent.update(batch)
+        # smooth-control training starts once landing is learned (level 2), easing in over 2M steps
+        if p["level"] >= 2:
+            p.setdefault("caps_from", p["timesteps"])
+            self.agent.caps_scale = min(1.0, (p["timesteps"] - p["caps_from"]) / 2e6)
+        else:
+            self.agent.caps_scale = 0.0
+        stats = (self.agent.update(batch, epochs=5, minibatch=4096) if self.device == "gpu"
+                 else self.agent.update(batch))
         n = len(batch["obs"])
         p["timesteps"] += n
         p["updates"] += 1
@@ -320,16 +328,18 @@ def stop_background(proc, cmd_q, out_q, timeout=20):
     return msgs
 
 
-def background(brain_dir, cmd_q, out_q, n_workers):
+def background(brain_dir, cmd_q, out_q, n_workers, device="cpu"):
     """Runs in its own process while the app shows live progress."""
     msgs = []
-    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append)
+    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device)
     try:
         tr.start_workers()
     except RuntimeError as e:
         out_q.put({"type": "error", "msg": str(e)})
         return
-    out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "meta": tr.meta()})
+    out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "device": tr.device, "meta": tr.meta(),
+               "log": msgs[:]})
+    msgs.clear()
     try:
         while True:
             try:

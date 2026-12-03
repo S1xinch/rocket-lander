@@ -21,6 +21,7 @@ import numpy as np
 import pygame
 
 from . import __version__, settings, trainer, updater
+from .backend import gpu_status
 from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
@@ -121,6 +122,7 @@ class App:
         self.train_log = []
         self.confirm_reset = False
         self.brain_view = BrainView()
+        self.gpu_ok, self.gpu_msg = gpu_status()
 
         # world view placement
         avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
@@ -205,7 +207,8 @@ class App:
         self.train_cmd, self.train_out = ctx.Queue(), ctx.Queue()
         workers = self.cfg.get("train_workers", 0) or None
         self.train_proc = ctx.Process(target=trainer.background,
-                                      args=(self.brain, self.train_cmd, self.train_out, workers))
+                                      args=(self.brain, self.train_cmd, self.train_out, workers,
+                                            self.cfg.get("train_device", "cpu")))
         self.train_proc.start()
         self.train_status = "Starting..."
 
@@ -233,7 +236,9 @@ class App:
                     self.train_log = (self.train_log + msg["log"])[-6:]
                 elif msg["type"] == "started":
                     self.train_workers = msg["workers"]
-                    self.train_status = f"Training on {msg['workers']} CPU processes"
+                    self.train_log = (self.train_log + msg.get("log", []))[-6:]
+                    self.train_status = ("Training on the NVIDIA GPU" if msg.get("device") == "gpu"
+                                         else f"Training on {msg['workers']} CPU processes")
                     self.policy.meta = msg["meta"]
                 elif msg["type"] == "error":
                     self.train_status = msg["msg"]
@@ -759,7 +764,14 @@ class App:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda k=key, a=lo, b=hi: bump(k, -1, a, b)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda k=key, a=lo, b=hi: bump(k, 1, a, b)))
                 y += 40
-            y += 40
+
+            def flip_device():
+                cfg["train_device"] = "cpu" if cfg.get("train_device") == "gpu" or not self.gpu_ok else "gpu"
+                settings.save(cfg)
+
+            btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "GPU" if cfg.get("train_device") == "gpu" else "CPU",
+                               flip_device, toggle=lambda: cfg.get("train_device") == "gpu"))
+            y += 80
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
@@ -880,19 +892,21 @@ class App:
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
-                          "Training CPU processes"]:
+                          "Training CPU processes", "Train on"]:
                 self.text(label, (x0, yy))
                 yy += 40
             self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
             self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 296), anchor="topright")
             tw = self.cfg.get("train_workers", 0)
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
-            self.text("Applies next time training starts.", (x0, TOP_H + 362), color=MUTED)
+            gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
+            for i, chunk in enumerate(self.wrap(gpu_line + " Changes apply next time training starts.", PANEL_W - 32)):
+                self.text(chunk, (x0, TOP_H + 406 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 500 + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 560 + i * 20), color=MUTED)
         for b in self.buttons:
             b.draw(scr, self.f_small, mouse)
 

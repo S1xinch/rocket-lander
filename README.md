@@ -63,7 +63,7 @@ Training uses PPO with a curriculum. It has to land 70% of the time on a level b
 From source, with an NVIDIA card and recent drivers:
 
 ```
-pip install -r requirements.txt cupy-cuda12x
+pip install -r requirements.txt "cupy-cuda12x[ctk]"
 python main.py
 ```
 

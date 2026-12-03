@@ -1,7 +1,7 @@
 """CPU (numpy) or NVIDIA GPU (CuPy) for the batched simulator and the learning maths.
 
 CuPy copies numpy's API, so the same code runs on either. It's optional: install it with
-    pip install cupy-cuda12x
+    pip install "cupy-cuda12x[ctk]"
 and pick "NVIDIA GPU" in Settings (or train.py --device gpu).
 """
 from __future__ import annotations

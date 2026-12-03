@@ -20,7 +20,8 @@ def _setup_bundled_cuda():
     base = getattr(sys, "_MEIPASS", None)
     if not base or _dll_dirs or os.name != "nt":
         return
-    for d in glob.glob(os.path.join(base, "nvidia", "*", "bin")) + glob.glob(os.path.join(base, "nvidia", "*", "lib")):
+    dirs = {os.path.dirname(f) for f in glob.glob(os.path.join(base, "nvidia", "**", "*.dll"), recursive=True)}
+    for d in sorted(dirs):
         try:
             os.add_dll_directory(d)
             _dll_dirs.append(d)

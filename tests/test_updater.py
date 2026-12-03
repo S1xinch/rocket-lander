@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sys
@@ -7,29 +8,180 @@ import pytest
 
 from rocketlander import updater
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import make_update_packs  # noqa: E402
+
 
 @pytest.fixture
 def fake_frozen(monkeypatch):
     launched = []
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(updater.subprocess, "Popen", lambda args, **k: launched.append(args))
+    monkeypatch.setattr(updater.subprocess, "run", lambda args, **k: launched.append(args))
     monkeypatch.setattr(updater.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
     return launched
 
 
-def test_windows_swap(tmp_path, monkeypatch, fake_frozen):
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+
+
+def make_app(root, exe, files):
+    for rel, data in files.items():
+        write(os.path.join(root, *rel.split("/")), data)
+    write(os.path.join(root, exe), files.get(exe, b"exe"))
+    return root
+
+
+def release(tmp_path, app_dir, edition, exe, version="9.9.9", full_name=None):
+    """Build the patch files and a full zip like the release workflow, as file:// assets."""
+    out = tmp_path / "release"
+    make_update_packs.make(str(app_dir), edition, exe, version, str(out))
+    full_name = full_name or ("RocketLander-GPU-windows.zip" if edition == "gpu" else "RocketLander-windows.zip")
+    shutil.make_archive(str(out / full_name)[:-4], "zip", os.path.dirname(app_dir), os.path.basename(app_dir))
+    assets = {p.name: (p.as_uri(), p.stat().st_size) for p in out.iterdir()}
+    return {"version": version, "url": assets[full_name][0], "assets": assets, "newer": True, "notes": ""}
+
+
+def apply_swap(launched):
+    """Do what swap.bat would do on Windows, reading it back from the script."""
+    bat = open(launched[-1][2]).read()
+    line = next(x for x in bat.splitlines() if x.startswith("robocopy"))
+    new_dir, app_dir = line.split('"')[1], line.split('"')[3]
+    for dirpath, _, names in os.walk(new_dir):
+        for n in names:
+            src = os.path.join(dirpath, n)
+            dst = os.path.join(app_dir, os.path.relpath(src, new_dir))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+    removed = os.path.join(os.path.dirname(launched[-1][2]), "removed.txt")
+    if os.path.exists(removed):
+        for rel in open(removed).read().split():
+            os.remove(os.path.join(app_dir, *rel.split("\\")))
+    return bat
+
+
+def test_pack_grouping_splits_big_folders(monkeypatch):
+    monkeypatch.setattr(make_update_packs, "PACK_LIMIT", 100)
+    files = [("_internal/nvidia/cublas/a.dll", 80), ("_internal/nvidia/cudart/b.dll", 60),
+             ("_internal/numpy/c.pyd", 10), ("_internal/python312.dll", 30)]
+    groups = make_update_packs.group(files)
+    assert groups["_internal/nvidia/cublas"] == ["_internal/nvidia/cublas/a.dll"]
+    assert groups["_internal/nvidia/cudart"] == ["_internal/nvidia/cudart/b.dll"]
+    assert groups["_internal/files"] == ["_internal/python312.dll"]
+    assert make_update_packs.pack_name("gpu", "_internal/nvidia/cublas") == "gpu-pack-_internal.nvidia.cublas.zip"
+
+
+def test_patch_downloads_only_changed_packs(tmp_path, monkeypatch, fake_frozen):
     monkeypatch.setattr(updater, "IS_MAC", False)
+    monkeypatch.setattr(updater, "GPU_EDITION", True)
+    monkeypatch.setattr(make_update_packs, "PACK_LIMIT", 1000)
+    big = os.urandom(5000)
+    old = {"_internal/nvidia/cublas.dll": big, "_internal/numpy/core.pyd": b"numpy1",
+           "_internal/dropped.txt": b"bye", "RocketLander-GPU.exe": b"exe v1"}
+    installed = make_app(str(tmp_path / "Games" / "RocketLander-GPU"), "RocketLander-GPU.exe", old)
+    release(tmp_path / "r1", installed, "gpu", "RocketLander-GPU.exe", "1.0.0")   # writes its update-manifest.json
+    user_file = os.path.join(installed, "my notes.txt")
+    write(user_file, "keep me")
+
+    new = dict(old, **{"RocketLander-GPU.exe": b"exe v2", "_internal/numpy/core.pyd": b"numpy2",
+                       "_internal/numpy/new.pyd": b"added"})
+    del new["_internal/dropped.txt"]
+    build = make_app(str(tmp_path / "build" / "RocketLander-GPU"), "RocketLander-GPU.exe", new)
+    info = release(tmp_path / "r2", build, "gpu", "RocketLander-GPU.exe", "2.0.0")
+    monkeypatch.setattr(sys, "executable", os.path.join(installed, "RocketLander-GPU.exe"))
+
+    fetched = []
+    real_download = updater.download
+    monkeypatch.setattr(updater, "download", lambda url, *a, **k: (fetched.append(os.path.basename(url)),
+                                                                   real_download(url, *a, **k)))
+    with pytest.raises(SystemExit):
+        updater.install(info)
+    assert "RocketLander-GPU-windows.zip" not in fetched                 # no full download
+    assert not any("nvidia" in f for f in fetched)                       # the big unchanged pack stayed put
+    assert open(os.path.join(installed, "RocketLander-GPU.exe"), "rb").read() == b"exe v1"   # nothing swapped yet
+
+    bat = apply_swap(fake_frozen)
+    assert "/MIR" not in bat and "/E" in bat
+    assert open(os.path.join(installed, "RocketLander-GPU.exe"), "rb").read() == b"exe v2"
+    assert open(os.path.join(installed, "_internal", "numpy", "new.pyd"), "rb").read() == b"added"
+    assert not os.path.exists(os.path.join(installed, "_internal", "dropped.txt"))
+    assert open(user_file).read() == "keep me"                           # never deletes files it didn't install
+    manifest = json.load(open(os.path.join(installed, "update-manifest.json")))
+    assert updater.plan_patch(manifest, installed) == ([], [], [])       # now matches the release exactly
+
+
+def test_corrupt_pack_falls_back_to_full_download(tmp_path, monkeypatch, fake_frozen):
+    monkeypatch.setattr(updater, "IS_MAC", False)
+    monkeypatch.setattr(updater, "GPU_EDITION", False)
+    exe = os.urandom(1_200_000)   # same exe in both, so the patch is small and gets tried
+    installed = make_app(str(tmp_path / "RocketLander"), "RocketLander.exe",
+                         {"_internal/a.pyd": b"a1", "RocketLander.exe": exe})
+    build = make_app(str(tmp_path / "build" / "RocketLander"), "RocketLander.exe",
+                     {"_internal/a.pyd": b"a2", "RocketLander.exe": exe})
+    info = release(tmp_path, build, "win", "RocketLander.exe")
+    pack = [n for n in info["assets"] if n.startswith("win-pack-") and n != "win-pack-app.zip"][0]
+    path = info["assets"][pack][0][len("file://"):]
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("_internal/a.pyd", b"tampered")                        # wrong hash, same name
+    info["assets"][pack] = (info["assets"][pack][0], os.path.getsize(path))
+    monkeypatch.setattr(sys, "executable", os.path.join(installed, "RocketLander.exe"))
+    statuses = []
+    with pytest.raises(SystemExit):
+        updater.install(info, status=statuses.append)
+    assert any("full app" in s for s in statuses)
+    apply_swap(fake_frozen)
+    assert open(os.path.join(installed, "_internal", "a.pyd"), "rb").read() == b"a2"
+
+
+def test_unsafe_manifest_paths_are_refused():
+    for bad in ["../evil.dll", "/etc/passwd", "C:/Windows/x.dll", "a/../../b", ""]:
+        with pytest.raises(RuntimeError):
+            updater.safe_rel(bad)
+    assert updater.safe_rel("_internal/a.dll") == os.path.join("_internal", "a.dll")
+
+
+def test_onefile_install_moves_to_folder_app(tmp_path, monkeypatch, fake_frozen):
+    monkeypatch.setattr(updater, "IS_MAC", False)
+    monkeypatch.setattr(updater, "GPU_EDITION", False)
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    exe = downloads / "RocketLander.exe"
+    exe.write_text("old onefile")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    build = make_app(str(tmp_path / "build" / "RocketLander"), "RocketLander.exe",
+                     {"_internal/a.pyd": b"a", "RocketLander.exe": os.urandom(1_200_000)})
+    info = release(tmp_path, build, "win", "RocketLander.exe")
+    assert not updater.is_folder_app()
+    with pytest.raises(SystemExit):
+        updater.install(info)
+    new_exe = downloads / "RocketLander" / "RocketLander.exe"
+    assert new_exe.stat().st_size == 1_200_000 and (downloads / "RocketLander" / "_internal" / "a.pyd").exists()
+    assert (downloads / "RocketLander" / "update-manifest.json").exists()
+    assert (downloads / "RocketLander.old.exe").read_text() == "old onefile" and not exe.exists()
+    assert fake_frozen[0][0] == "powershell" and "Rocket Lander.lnk" in fake_frozen[0][-1]
+    assert fake_frozen[-1] == [str(new_exe)]
+    monkeypatch.setattr(sys, "executable", str(new_exe))   # the new app tidies the old exe away
+    updater.cleanup_old()
+    assert not (downloads / "RocketLander.old.exe").exists()
+
+
+def test_onefile_migration_never_overwrites_someone_elses_folder(tmp_path, monkeypatch, fake_frozen):
+    monkeypatch.setattr(updater, "IS_MAC", False)
+    monkeypatch.setattr(updater, "GPU_EDITION", False)
+    (tmp_path / "RocketLander").mkdir()
+    (tmp_path / "RocketLander" / "save.dat").write_text("mine")
     exe = tmp_path / "RocketLander.exe"
     exe.write_text("old")
-    new = tmp_path / "srv.exe"
-    new.write_bytes(os.urandom(1_200_000))
     monkeypatch.setattr(sys, "executable", str(exe))
+    build = make_app(str(tmp_path / "build" / "RocketLander"), "RocketLander.exe",
+                     {"RocketLander.exe": os.urandom(1_200_000)})
     with pytest.raises(SystemExit):
-        updater.install(new.as_uri())
-    assert exe.stat().st_size == 1_200_000 and (tmp_path / "RocketLander.old.exe").exists()
-    assert fake_frozen == [[str(exe)]]
-    updater.cleanup_old()
-    assert not (tmp_path / "RocketLander.old.exe").exists()
+        updater.install(release(tmp_path, build, "win", "RocketLander.exe"))
+    assert (tmp_path / "RocketLander" / "save.dat").read_text() == "mine"
+    assert (tmp_path / "RocketLander 2" / "RocketLander.exe").exists()
 
 
 def test_mac_swap(tmp_path, monkeypatch, fake_frozen):
@@ -38,7 +190,6 @@ def test_mac_swap(tmp_path, monkeypatch, fake_frozen):
     (app / "Contents" / "MacOS").mkdir(parents=True)
     (app / "Contents" / "MacOS" / "RocketLander").write_text("old")
     monkeypatch.setattr(sys, "executable", str(app / "Contents" / "MacOS" / "RocketLander"))
-    # update zip holding a new bundle
     build = tmp_path / "build" / "RocketLander.app" / "Contents" / "MacOS"
     build.mkdir(parents=True)
     (build / "RocketLander").write_bytes(os.urandom(1_200_000))
@@ -48,35 +199,12 @@ def test_mac_swap(tmp_path, monkeypatch, fake_frozen):
     monkeypatch.setattr(updater.subprocess, "run",
                         lambda args, **k: zipfile.ZipFile(args[3]).extractall(args[4]))
     with pytest.raises(SystemExit):
-        updater.install(zpath.as_uri())
+        updater.install({"url": zpath.as_uri(), "assets": {}})
     assert (app / "Contents" / "MacOS" / "RocketLander").stat().st_size == 1_200_000
     assert (tmp_path / "Applications" / "RocketLander.app.old").is_dir()
     assert fake_frozen == [["open", "-n", str(app)]]
     updater.cleanup_old()
     assert not (tmp_path / "Applications" / "RocketLander.app.old").exists()
-
-
-def test_gpu_edition_update_unzips_and_schedules_safe_swap(tmp_path, monkeypatch, fake_frozen):
-    monkeypatch.setattr(updater, "IS_MAC", False)
-    monkeypatch.setattr(updater, "GPU_EDITION", True)
-    app_dir = tmp_path / "Games" / "RocketLander-GPU"
-    app_dir.mkdir(parents=True)
-    exe = app_dir / "RocketLander-GPU.exe"
-    exe.write_text("old")
-    monkeypatch.setattr(sys, "executable", str(exe))
-    build = tmp_path / "build" / "RocketLander-GPU"
-    (build / "_internal").mkdir(parents=True)
-    (build / "RocketLander-GPU.exe").write_bytes(os.urandom(1_200_000))
-    zpath = tmp_path / "RocketLander-GPU-windows.zip"
-    shutil.make_archive(str(zpath)[:-4], "zip", tmp_path / "build")
-    with pytest.raises(SystemExit):
-        updater.install(zpath.as_uri())
-    cmd = fake_frozen[0]
-    bat = open(cmd[2]).read()
-    assert cmd[:2] == ["cmd", "/c"]
-    assert "/MIR" not in bat and "/E" in bat                 # copies over, never deletes the user's other files
-    assert str(app_dir) in bat and "RocketLander-GPU.exe" in bat
-    assert exe.read_text() == "old"                           # nothing touched until the app has closed
 
 
 def test_restart_drops_old_app_environment(monkeypatch):

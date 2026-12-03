@@ -1,17 +1,26 @@
-"""Checks GitHub Releases for a newer version and swaps the running app in place.
+"""Checks GitHub Releases for a newer version and updates the app in place.
 
-Windows lets a running .exe be renamed but not overwritten, so the update:
-  1. downloads the new exe next to the current one (RocketLander.new.exe)
-  2. renames the running exe to RocketLander.old.exe
-  3. renames the new exe to the original name and starts it
-  4. the new copy deletes RocketLander.old.exe when it starts
+Windows (normal and GPU editions) are folder apps. Each release publishes, per edition:
+  manifest-<edition>.json   every file in the app with its size, SHA-256 and the pack holding it
+  <edition>-pack-*.zip      the app's files, grouped by folder into packs
+The app hashes its own files, downloads only the packs holding files that differ, checks every
+extracted file against the manifest, and swaps them in after it has closed. If anything is missing
+or looks wrong, or the patch would be nearly as big as the whole app, it downloads the full zip.
 
-macOS: downloads RocketLander-mac.zip, unpacks it with ditto, swaps the .app bundle
-the same way (old one becomes RocketLander.app.old) and reopens it.
+Windows lets a running .exe or loaded DLL be renamed but not overwritten, so the swap runs from a
+small batch file that waits for the app to exit, copies the new files over it, deletes files that
+the new version no longer has, and starts the app again.
+
+Older one-file installs (a single RocketLander.exe) move to the folder app on their next update:
+the folder goes next to the old exe as "RocketLander", and the old exe is replaced by a shortcut.
+
+macOS: downloads RocketLander-mac.zip, unpacks it with ditto, swaps the .app bundle (the old one
+becomes RocketLander.app.old) and reopens it.
 """
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -20,10 +29,13 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 
 from . import REPO, __version__
 
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
+LOCAL_MANIFEST = "update-manifest.json"
+FULL_IF_PATCH_OVER = 0.7      # download the full zip instead when the patch is this share of it or more
 
 
 def _ssl_context():
@@ -41,16 +53,30 @@ def _ssl_context():
 SSL = _ssl_context()
 IS_MAC = sys.platform == "darwin"
 GPU_EDITION = os.path.basename(sys.executable).lower().startswith("rocketlander-gpu")
-if IS_MAC:
-    ASSET = "RocketLander-mac.zip"
-elif GPU_EDITION:
-    ASSET = "RocketLander-GPU-windows.zip"
-else:
-    ASSET = "RocketLander.exe"
 
 
 def is_frozen():
     return getattr(sys, "frozen", False)
+
+
+def is_folder_app():
+    """True for the folder builds (exe next to an _internal folder), False for the old one-file exe."""
+    return GPU_EDITION or os.path.isdir(os.path.join(os.path.dirname(sys.executable), "_internal"))
+
+
+def edition():
+    if IS_MAC:
+        return "mac"
+    return "gpu" if GPU_EDITION else "win"
+
+
+def full_asset():
+    """The full download for this install, used for first installs and as the fallback."""
+    if IS_MAC:
+        return "RocketLander-mac.zip"
+    if GPU_EDITION:
+        return "RocketLander-GPU-windows.zip"
+    return "RocketLander-windows.zip"
 
 
 def parse_version(tag):
@@ -62,18 +88,18 @@ def parse_version(tag):
 
 
 def check_latest(timeout=8):
-    """Returns dict(version, url, notes, newer) or raises on network errors."""
+    """Returns dict(version, url, notes, newer, assets) or raises on network errors.
+    url is the full download; assets maps every asset name to (url, size)."""
     req = urllib.request.Request(API, headers={"User-Agent": "RocketLander-updater",
                                                "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout, context=SSL) as r:
         data = json.load(r)
     tag = data.get("tag_name", "0.0.0")
-    url = None
-    for asset in data.get("assets", []):
-        if asset.get("name", "").lower() == ASSET.lower():
-            url = asset.get("browser_download_url")
-    return {"version": tag.lstrip("vV"), "url": url, "notes": data.get("body") or "",
-            "newer": parse_version(tag) > parse_version(__version__)}
+    assets = {a.get("name", ""): (a.get("browser_download_url"), a.get("size") or 0)
+              for a in data.get("assets", [])}
+    full = {k.lower(): v for k, v in assets.items()}.get(full_asset().lower())
+    return {"version": tag.lstrip("vV"), "url": full[0] if full else None, "notes": data.get("body") or "",
+            "newer": parse_version(tag) > parse_version(__version__), "assets": assets}
 
 
 def app_path():
@@ -89,19 +115,25 @@ def old_path(app):
 
 
 def cleanup_old():
+    """Remove what the last update left behind: the old exe or .app, and after a move from the
+    one-file exe to the folder app, the old exe in the folder above."""
     if not is_frozen():
         return
-    old = old_path(app_path())
-    try:
-        if os.path.isdir(old):
-            shutil.rmtree(old)
-        elif os.path.exists(old):
-            os.remove(old)
-    except OSError:
-        pass
+    app = app_path()
+    olds = [old_path(app)]
+    if not IS_MAC:
+        olds.append(os.path.join(os.path.dirname(os.path.dirname(app)), "RocketLander.old.exe"))
+    for old in olds:
+        try:
+            if os.path.isdir(old):
+                shutil.rmtree(old)
+            elif os.path.exists(old):
+                os.remove(old)
+        except OSError:
+            pass
 
 
-def download(url, dest, progress=None):
+def download(url, dest, progress=None, expected_size=None):
     req = urllib.request.Request(url, headers={"User-Agent": "RocketLander-updater"})
     with urllib.request.urlopen(req, timeout=30, context=SSL) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
@@ -114,7 +146,8 @@ def download(url, dest, progress=None):
             done += len(chunk)
             if progress and total:
                 progress(done / total)
-    if os.path.getsize(dest) < 1_000_000:
+    size = os.path.getsize(dest)
+    if (size != expected_size) if expected_size else size < 1_000_000:
         os.remove(dest)
         raise RuntimeError("Download looks incomplete, update cancelled.")
 
@@ -131,69 +164,278 @@ def fresh_env():
     return env
 
 
-def swap_script(pid, new_dir, app_dir, exe, tmp):
-    """Windows batch file: wait for this app to close, copy the new files over it, start it again.
-    Copies over (robocopy /E), never mirrors, so nothing else in the folder can be deleted."""
-    return "\r\n".join([
+# ------------------------------------------------------------------ manifests and patching
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_rel(rel):
+    """A manifest path must stay inside the app folder."""
+    parts = rel.replace("\\", "/").split("/")
+    if not rel or rel.startswith(("/", "\\")) or ":" in rel or any(p in ("", ".", "..") for p in parts):
+        raise RuntimeError(f"Unsafe path in update manifest: {rel!r}")
+    return os.path.join(*parts)
+
+
+def read_local_manifest(app_dir):
+    try:
+        with open(os.path.join(app_dir, LOCAL_MANIFEST)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def plan_patch(manifest, app_dir):
+    """Compare the release's manifest with the files on disk.
+    Returns (changed files, packs to download, files to delete).
+    Hashing the real files (not trusting a saved list) means a half-finished update fixes itself."""
+    changed = []
+    for rel, info in manifest["files"].items():
+        path = os.path.join(app_dir, safe_rel(rel))
+        try:
+            if os.path.getsize(path) == info["size"] and sha256_file(path) == info["sha256"]:
+                continue
+        except OSError:
+            pass
+        changed.append(rel)
+    packs = sorted({manifest["files"][rel]["pack"] for rel in changed})
+    removed = []
+    old = read_local_manifest(app_dir)
+    if old and isinstance(old.get("files"), dict):   # only ever delete files an earlier update put there
+        removed = sorted(rel for rel in old["files"] if rel not in manifest["files"])
+        for rel in removed:
+            safe_rel(rel)
+    return changed, packs, removed
+
+
+def build_patch(manifest, changed, pack_files, staging):
+    """Extract the changed files from the downloaded packs into staging and check every one."""
+    want = {}
+    for rel in changed:
+        want.setdefault(manifest["files"][rel]["pack"], []).append(rel)
+    for pack, rels in want.items():
+        with zipfile.ZipFile(pack_files[pack]) as z:
+            names = set(z.namelist())
+            for rel in rels:
+                if rel not in names:
+                    raise RuntimeError(f"{pack} is missing {rel}.")
+                dest = os.path.join(staging, safe_rel(rel))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with z.open(rel) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+                info = manifest["files"][rel]
+                if os.path.getsize(dest) != info["size"] or sha256_file(dest) != info["sha256"]:
+                    raise RuntimeError(f"{rel} failed its check after downloading.")
+    with open(os.path.join(staging, LOCAL_MANIFEST), "w") as f:
+        json.dump(manifest, f)
+
+
+def swap_script(pid, new_dir, app_dir, exe, tmp, removed_list=None):
+    """Windows batch file: wait for this app to close, copy the new files over it, delete files the
+    new version dropped, start it again. Copies over (robocopy /E), never mirrors, so nothing else in
+    the folder can be deleted. The update manifest is copied last, so it only records a finished swap."""
+    lines = [
         "@echo off",
         ":wait",
         f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)',
-        f'robocopy "{new_dir}" "{app_dir}" /E /IS /IT /NFL /NDL /NJH /NJS /NP >nul',
+        f'robocopy "{new_dir}" "{app_dir}" /E /IS /IT /R:30 /W:1 /XF {LOCAL_MANIFEST} /NFL /NDL /NJH /NJS /NP >nul',
+        "if errorlevel 8 goto start",
+    ]
+    if removed_list:
+        lines.append(f'for /f "usebackq delims=" %%f in ("{removed_list}") do del /f /q "{app_dir}\\%%f" 2>nul')
+    lines += [
+        f'if exist "{new_dir}\\{LOCAL_MANIFEST}" copy /y "{new_dir}\\{LOCAL_MANIFEST}" "{app_dir}\\{LOCAL_MANIFEST}" >nul',
+        ":start",
         f'start "" "{exe}"',
         f'rmdir /s /q "{tmp}"',
         'del "%~f0"',
-    ])
+    ]
+    return "\r\n".join(lines)
 
 
-def install_gpu_edition(url, progress=None):
-    import zipfile
-    tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
-    zipf = os.path.join(tmp, ASSET)
-    download(url, zipf, progress)
-    with zipfile.ZipFile(zipf) as z:
-        z.extractall(os.path.join(tmp, "new"))
-    found = glob.glob(os.path.join(tmp, "new", "**", "RocketLander-GPU.exe"), recursive=True)
-    if not found:
-        raise RuntimeError("Update zip has no RocketLander-GPU.exe in it.")
-    new_dir = os.path.dirname(found[0])
-    app_dir = os.path.dirname(sys.executable)
+def run_swap(new_dir, app_dir, exe, tmp, removed=()):
+    removed_list = None
+    if removed:
+        removed_list = os.path.join(tmp, "removed.txt")
+        with open(removed_list, "w") as f:
+            f.write("\n".join(r.replace("/", "\\") for r in removed) + "\n")
     bat = os.path.join(tmp, "swap.bat")
     with open(bat, "w") as f:
-        f.write(swap_script(os.getpid(), new_dir, app_dir, sys.executable, tmp))
+        f.write(swap_script(os.getpid(), new_dir, app_dir, exe, tmp, removed_list))
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=fresh_env())
     os._exit(0)
 
 
-def install(url, progress=None):
-    """Download and swap in the new version, then restart. Only works for the packaged app."""
+def fetch_manifest(info, tmp):
+    name = f"manifest-{edition()}.json"
+    asset = info.get("assets", {}).get(name)
+    if not asset:
+        return None
+    path = os.path.join(tmp, name)
+    download(asset[0], path, expected_size=asset[1] or None)
+    with open(path) as f:
+        manifest = json.load(f)
+    if not isinstance(manifest.get("files"), dict) or not manifest["files"]:
+        raise RuntimeError("Update manifest is empty.")
+    return manifest
+
+
+def try_patch(info, app_dir, tmp, progress=None, status=None):
+    """Patch the folder app in place. Returns False when a full download is the better choice."""
+    manifest = fetch_manifest(info, tmp)
+    if not manifest:
+        return False
+    if status:
+        status("Checking which files changed...")
+    changed, packs, removed = plan_patch(manifest, app_dir)
+    assets = info.get("assets", {})
+    if any(p not in assets for p in packs):
+        return False
+    patch_bytes = sum(assets[p][1] for p in packs)
+    full = assets.get(full_asset())
+    if full and full[1] and patch_bytes >= FULL_IF_PATCH_OVER * full[1]:
+        return False
+    total = max(patch_bytes, 1)
+    done = 0
+    pack_files = {}
+    for p in packs:
+        if status:
+            status(f"Downloading {len(packs)} changed part{'s' * (len(packs) != 1)} "
+                   f"({patch_bytes / 1e6:.0f} MB instead of {(full[1] if full else 0) / 1e6:.0f} MB)...")
+        dest = os.path.join(tmp, p)
+        size = assets[p][1]
+        download(assets[p][0], dest, expected_size=size or None,
+                 progress=(lambda f, d=done, s=size: progress((d + f * s) / total)) if progress else None)
+        done += size
+        pack_files[p] = dest
+    staging = os.path.join(tmp, "new")
+    os.makedirs(staging, exist_ok=True)
+    build_patch(manifest, changed, pack_files, staging)
+    for p in pack_files.values():
+        os.remove(p)
+    exe = os.path.join(app_dir, manifest.get("exe") or os.path.basename(sys.executable))
+    run_swap(staging, app_dir, exe, tmp, removed)
+    return True
+
+
+def install_folder_full(url, app_dir, exe_name, tmp, progress=None, info=None):
+    """Download the whole zip and copy it over the app folder."""
+    zipf = os.path.join(tmp, "full.zip")
+    download(url, zipf, progress)
+    with zipfile.ZipFile(zipf) as z:
+        z.extractall(os.path.join(tmp, "unzipped"))
+    os.remove(zipf)
+    found = glob.glob(os.path.join(tmp, "unzipped", "**", exe_name), recursive=True)
+    if not found:
+        raise RuntimeError(f"Update zip has no {exe_name} in it.")
+    new_dir = os.path.dirname(found[0])
+    removed = ()
+    try:   # with the manifest, files the new version dropped can be cleaned up too
+        manifest = fetch_manifest(info or {}, tmp)
+        if manifest:
+            with open(os.path.join(new_dir, LOCAL_MANIFEST), "w") as f:
+                json.dump(manifest, f)
+            old = read_local_manifest(app_dir)
+            if old and isinstance(old.get("files"), dict):
+                removed = [r for r in old["files"] if r not in manifest["files"] and safe_rel(r)]
+    except Exception:
+        pass
+    return new_dir, removed
+
+
+def install_folder(info, progress=None, status=None):
+    app_dir = os.path.dirname(sys.executable)
+    exe_name = os.path.basename(sys.executable)
+    tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+    try:
+        if try_patch(info, app_dir, tmp, progress, status):
+            return
+    except Exception as e:
+        if status:
+            status(f"Patch didn't work ({e}), downloading the full app instead...")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+    if not info.get("url"):
+        raise RuntimeError("This release has no download for this edition yet.")
+    if status:
+        status("Downloading the full app...")
+    new_dir, removed = install_folder_full(info["url"], app_dir, exe_name, tmp, progress, info)
+    run_swap(new_dir, app_dir, sys.executable, tmp, removed)
+
+
+def shortcut_command(lnk, target):
+    """PowerShell that makes a Windows shortcut."""
+    q = lambda s: "'" + s.replace("'", "''") + "'"
+    return ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + q(lnk) + ");"
+            "$s.TargetPath=" + q(target) + ";$s.WorkingDirectory=" + q(os.path.dirname(target)) + ";$s.Save()")
+
+
+def migrate_onefile(info, progress=None, status=None):
+    """Move an old one-file install to the folder app, which can be patched from then on."""
+    url = info.get("url")
+    if not url:
+        raise RuntimeError("This release has no folder download yet.")
+    exe = sys.executable
+    folder = os.path.dirname(exe)
+    tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+    if status:
+        status("Moving to the folder version of the app (one time only)...")
+    new_dir, _ = install_folder_full(url, folder, "RocketLander.exe", tmp, progress, info)
+    dest = os.path.join(folder, "RocketLander")
+    n = 2
+    while os.path.exists(dest) and not os.path.isdir(os.path.join(dest, "_internal")):
+        dest = os.path.join(folder, f"RocketLander {n}")   # never touch a folder that isn't ours
+        n += 1
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    shutil.move(new_dir, dest)
+    new_exe = os.path.join(dest, "RocketLander.exe")
+    old = old_path(exe)
+    if os.path.exists(old):
+        os.remove(old)
+    os.replace(exe, old)   # the new app deletes this when it starts
+    lnk = os.path.join(folder, "Rocket Lander.lnk")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", shortcut_command(lnk, new_exe)],
+                       timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+    shutil.rmtree(tmp, ignore_errors=True)
+    subprocess.Popen([new_exe], close_fds=True, env=fresh_env(), cwd=dest)
+    os._exit(0)
+
+
+def install(info, progress=None, status=None):
+    """Download and swap in the new version, then restart. Only works for the packaged app.
+    info is what check_latest returned."""
     if not is_frozen():
         raise RuntimeError("Running from source: update with 'git pull' instead.")
+    if IS_MAC:
+        install_mac(info["url"], progress)
+    elif is_folder_app():
+        install_folder(info, progress, status)
+    else:
+        migrate_onefile(info, progress, status)
+
+
+def install_mac(url, progress=None):
     app = app_path()
     old = old_path(app)
-    folder = os.path.dirname(app)
-    if GPU_EDITION:
-        install_gpu_edition(url, progress)
-        return
-    if IS_MAC:
-        tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
-        zipf = os.path.join(tmp, ASSET)
-        download(url, zipf, progress)
-        subprocess.run(["ditto", "-x", "-k", zipf, tmp], check=True)  # keeps symlinks and permissions
-        new = os.path.join(tmp, "RocketLander.app")
-        if not os.path.isdir(new):
-            raise RuntimeError("Update zip has no RocketLander.app in it.")
-        if os.path.exists(old):
-            shutil.rmtree(old)
-        os.replace(app, old)
-        shutil.move(new, app)
-        subprocess.Popen(["open", "-n", app], env=fresh_env())
-    else:
-        new = os.path.join(folder, "RocketLander.new.exe")
-        download(url, new, progress)
-        if os.path.exists(old):
-            os.remove(old)
-        os.replace(app, old)
-        os.replace(new, app)
-        subprocess.Popen([app], close_fds=True, env=fresh_env())
+    tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+    zipf = os.path.join(tmp, "RocketLander-mac.zip")
+    download(url, zipf, progress)
+    subprocess.run(["ditto", "-x", "-k", zipf, tmp], check=True)  # keeps symlinks and permissions
+    new = os.path.join(tmp, "RocketLander.app")
+    if not os.path.isdir(new):
+        raise RuntimeError("Update zip has no RocketLander.app in it.")
+    if os.path.exists(old):
+        shutil.rmtree(old)
+    os.replace(app, old)
+    shutil.move(new, app)
+    subprocess.Popen(["open", "-n", app], env=fresh_env())
     os._exit(0)

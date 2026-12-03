@@ -4,6 +4,8 @@ A little 2D rocket that learns to land on a pad by itself. You train it on your 
 
 I got the idea from pre_alpha_'s "AI Rocket Tries 5,000 Landings" videos and wanted my own version I could mess with.
 
+There's also a **Creatures** tab: build a creature out of joints, bones and muscles, and it evolves a brain that makes it run, jump, climb or get over obstacles.
+
 ## Download
 
 Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest).
@@ -18,7 +20,7 @@ Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/re
 
 When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It downloads the new version, swaps it in place of the old one and reopens, so shortcuts keep working and you never reinstall. Turn on **Install updates automatically** in Settings if you don't want to be asked.
 
-Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.config/RocketLander/settings.json` on Mac. Training progress sits next to it in a `brain` folder. Updates never touch the brain folder.
+Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.config/RocketLander/settings.json` on Mac. Training progress sits next to it in a `brain` folder, and creatures in a `creatures` folder. Updates never touch either.
 
 ## What's in the app
 
@@ -27,7 +29,24 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 - **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
 - **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. Changes apply while the rocket is mid-flight.
 - **Brain**: a live map of the rocket's neural network. The 48 sensor inputs are on the left, two layers of 128 neurons in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
+- **Creatures**: build a creature and evolve it (see below).
 - **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
+
+## Creatures
+
+**Build** is the editor. Pick a tool: **Joint** adds a point, **Bone** joins two joints with a part that keeps its length, **Muscle** joins them with a part the brain can stretch or shorten by up to 35%. With Bone or Muscle you can click empty space to add a joint on the end, so you can draw a leg in a few clicks. Right-click deletes. Walker, Crawler, Worm and Hopper are there to start from. A triangle of bones is rigid; two bones meeting at a joint swing freely unless a muscle holds them.
+
+**Evolve** runs the learning. It's a genetic algorithm rather than the rocket's PPO:
+
+1. A population (200 by default) of the same creature gets random brains. Each brain is a small network: it senses every joint's position and speed, which joints touch the ground, how stretched each muscle is and a clock, and outputs one number per muscle.
+2. They all try the task. The scores are distance for Run and Obstacles, how high the lowest joint gets for Jump, and height reached for Climb.
+3. The best 5% go through unchanged. The rest of the next generation are children of good parents (picked by small tournaments from the top half), mixing their genes and with a few random mutations.
+
+You watch the top 10 of the latest generation replay their attempt, with the best one drawn in full. The chart shows the best and average score per generation. The best score never goes down, because the best creatures are always kept.
+
+Each task keeps its own progress. Changing the body starts evolution over, since a new body needs a new brain. On the GPU edition, evolution runs on the graphics card too, so you can turn the population up to a few thousand.
+
+The physics is simple on purpose: joints are 1 kg points, bones and muscles are springs, and the ground stops joints and grips them with friction. Everything runs 8 physics steps per brain decision, 60 decisions a second.
 
 ## How the rocket sees things
 
@@ -106,6 +125,9 @@ rocketlander/batch.py    the same rules for many rockets at once, used for train
 rocketlander/levels.py   random level generators
 rocketlander/app.py      the pygame app
 rocketlander/brainview.py the Brain tab
+rocketlander/creatures.py creature bodies, physics, tasks and the genetic algorithm
+rocketlander/evolver.py  runs evolution in the background and saves it
+rocketlander/creatureview.py the Creatures tab (editor and evolution view)
 rocketlander/updater.py  release check and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
 rocketlander/trainer.py  worker processes, curriculum, saving

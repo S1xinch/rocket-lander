@@ -117,3 +117,21 @@ def test_gpu_check_passes_on_fake_gpu(fake_gpu, monkeypatch):
     monkeypatch.setattr(gc, "get_xp", backend.get_xp)
     monkeypatch.setattr(gc, "gpu_status", backend.gpu_status)
     assert gc.run(log=lambda m: None)
+
+
+@pytest.mark.parametrize("task", ["run", "jump", "climb", "obstacles"])
+def test_creatures_on_fake_gpu_match_cpu(fake_gpu, task):
+    from rocketlander.creatures import PRESETS, TASKS, evaluate, layer_sizes, random_genomes
+    body = PRESETS["Crawler"]()
+    sizes = layer_sizes(body)
+    g = random_genomes(5, sizes, np.random.default_rng(4))
+    cpu = evaluate(body, TASKS[task], g, sizes, np)
+    gpu = evaluate(body, TASKS[task], g, sizes, fake_gpu)
+    assert type(gpu) is np.ndarray
+    assert np.allclose(cpu, gpu)
+
+
+def test_evolver_uses_fake_gpu(fake_gpu):
+    from rocketlander.evolver import _pick_xp
+    xp, device, note = _pick_xp("gpu")
+    assert xp is fake_gpu and device == "gpu" and note == ""

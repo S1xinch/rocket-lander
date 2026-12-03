@@ -63,4 +63,20 @@ def run(log=lambda m: print(m, flush=True)):
     log(f"Endings seen: {sorted(endings)}   mismatched endings: {mismatched_endings}")
     passed = worst_obs < 1e-4 and worst_rew < 1e-4 and mismatched_endings == 0 and "landed" in endings
     log("GPU simulator matches the CPU one." if passed else "GPU simulator DOES NOT match the CPU one - please send me this output.")
-    return passed
+    return check_creatures(xp, log) and passed
+
+
+def check_creatures(xp, log):
+    """Same creatures, same brains, every task: the GPU scores must match the CPU ones."""
+    from .creatures import PRESETS, TASKS, evaluate, layer_sizes, random_genomes
+    log("Checking creatures on the GPU...")
+    worst = 0.0
+    for name in ("Walker", "Crawler"):
+        body = PRESETS[name]()
+        sizes = layer_sizes(body)
+        g = random_genomes(8, sizes, np.random.default_rng(5))
+        for key, task in TASKS.items():
+            worst = max(worst, float(np.abs(evaluate(body, task, g, sizes, xp) - evaluate(body, task, g, sizes)).max()))
+    ok = worst < 1e-3
+    log(f"Biggest creature score difference: {worst:.2e}. " + ("Creatures match." if ok else "Creatures DO NOT match."))
+    return ok

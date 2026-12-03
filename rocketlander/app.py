@@ -4,6 +4,7 @@ Screens:
   Watch            the trained AI flying random levels, many rockets at once
   Training Replay  the AI's saved checkpoints from bad to good, like the video
   Sandbox          drag the pad, draw obstacles, change wind, watch the AI adapt
+  Creatures        build a creature from joints, bones and muscles and watch it evolve
   Settings         update checks, number of rockets, speed, display options
 """
 from __future__ import annotations
@@ -20,8 +21,9 @@ import urllib.error
 import numpy as np
 import pygame
 
-from . import __version__, settings, trainer, updater
+from . import __version__, evolver, settings, trainer, updater
 from .backend import gpu_status
+from .creatureview import CreatureScreen
 from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
@@ -142,6 +144,7 @@ class App:
         self.edit = None
         self.drag = None
         self._build_tabs()
+        self.creatures = CreatureScreen(self)
         self.watch_attempts = self.watch_landed = 0
         self.start_train_view()
         updater.cleanup_old()
@@ -163,7 +166,7 @@ class App:
     # ------------------------------------------------------------ tabs
     def _build_tabs(self):
         names = [("train", "Train"), ("watch", "Watch"), ("replay", "Training Replay"),
-                 ("sandbox", "Sandbox"), ("brain", "Brain"), ("settings", "Settings")]
+                 ("sandbox", "Sandbox"), ("brain", "Brain"), ("creatures", "Creatures"), ("settings", "Settings")]
         x = 12
         self.tabs = []
         for key, label in names:
@@ -179,7 +182,10 @@ class App:
         self.drag = None
         {"train": self.start_train_view, "watch": self.start_watch, "replay": self.start_replay,
          "sandbox": self.start_sandbox, "settings": self.start_train_view,
-         "brain": self.start_train_view}[key]()
+         "brain": self.start_train_view, "creatures": self.creatures.new_replay}[key]()
+
+    def save_cfg(self):
+        settings.save(self.cfg)
 
     # ------------------------------------------------------------ brain + training
     def reload_brain(self):
@@ -744,6 +750,8 @@ class App:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: f(-s)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: f(s)))
                 y += 38
+        elif self.screen_name == "creatures":
+            btns = self.creatures.panel_buttons(x0, TOP_H + 16, bw)
         elif self.screen_name == "settings":
             y = TOP_H + 90
             cfg = self.cfg
@@ -890,6 +898,8 @@ class App:
                                ("Pad speed", f"{self.edit_pad_speed:+.2f} m/s")]:
                 self.text(f"{label}: {val}", (x0, yy + 6))
                 yy += 38
+        elif name == "creatures":
+            self.creatures.draw_panel(x0, y, PANEL_W - 32)
         elif name == "settings":
             self.text("Settings", (x0, y), self.f_med)
             self.text(f"Version {__version__}", (x0, y + 30), color=MUTED)
@@ -944,6 +954,7 @@ class App:
     # ------------------------------------------------------------ loop
     def frame(self, events):
         self.poll_training()
+        self.creatures.poll()
         mouse = pygame.mouse.get_pos()
         self.buttons = self.panel_buttons()
         for e in events:
@@ -952,10 +963,16 @@ class App:
                     continue
                 if self.screen_name == "sandbox":
                     self.sandbox_mouse_down(e.pos, e.button)
+                elif self.screen_name == "creatures":
+                    self.creatures.mouse_down(e.pos, e.button)
             elif e.type == pygame.MOUSEMOTION and self.screen_name == "sandbox":
                 self.sandbox_mouse_move(e.pos)
+            elif e.type == pygame.MOUSEMOTION and self.screen_name == "creatures":
+                self.creatures.mouse_move(e.pos)
             elif e.type == pygame.MOUSEBUTTONUP and self.screen_name == "sandbox":
                 self.sandbox_mouse_up()
+            elif e.type == pygame.MOUSEBUTTONUP and self.screen_name == "creatures":
+                self.creatures.mouse_up()
             elif e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE and self.screen_name == "sandbox":
                 self.launch()
         self.buttons = self.panel_buttons()
@@ -964,11 +981,13 @@ class App:
         for _ in range(speed):
             {"train": self.update_train, "watch": self.update_watch, "replay": self.update_replay,
              "sandbox": self.update_sandbox, "settings": self.update_train,
-             "brain": self.update_train}[self.screen_name]()
+             "brain": self.update_train, "creatures": self.creatures.update}[self.screen_name]()
 
         self.screen.fill((255, 255, 255))
         name = self.screen_name
-        if name == "brain":
+        if name == "creatures":
+            self.creatures.draw(self.screen, pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1), mouse)
+        elif name == "brain":
             area = pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1)
             live = next((f for f in self.flyers if not f.rocket.done), self.flyers[0])
             self.brain_view.draw(self.screen, area, self.policy, live.rocket.observe(), mouse,
@@ -1009,6 +1028,7 @@ class App:
             events = pygame.event.get()
             if any(e.type == pygame.QUIT for e in events):
                 self.stop_training(wait=True)
+                self.creatures.stop(wait=True)
                 break
             self.frame(events)
             pygame.display.flip()
@@ -1047,6 +1067,9 @@ def main():
         with open(args[args.index("--gpu-info") + 1], "w") as f:
             f.write(diagnostics())
         return
+    if "--evolve-check" in args:
+        evolver.evolve_check(float(args[args.index("--evolve-check") + 1]))
+        return
     if "--train-check" in args:
         train_check(float(args[args.index("--train-check") + 1]))
         return
@@ -1054,8 +1077,10 @@ def main():
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         app = App(selftest=True)
         out = args[args.index("--selftest") + 1] if len(args) > args.index("--selftest") + 1 else None
-        for screen in ("watch", "replay", "sandbox", "brain", "settings"):
-            app.goto(screen)
+        for screen in ("watch", "replay", "sandbox", "brain", "creatures", "creatures_evolve", "settings"):
+            app.goto(screen.split("_")[0])
+            if screen == "creatures_evolve":
+                app.creatures.set_mode("evolve")
             for _ in range(120):
                 app.frame([])
             if out:

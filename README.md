@@ -31,10 +31,12 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 ## What's in the app
 
 - **Train**: start and stop training. The rockets on screen fly with whatever the brain knows right now, so you watch it improve live. The side panel shows attempts, landings, which level it's unlocked and the landing rate on each level. Training runs in background processes (you pick how many in Settings) and saves as it goes, so you can close the app and pick up later. **Reset brain** wipes it back to nothing.
-- **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 8 levels.
+- **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 11 levels. The bottom corner shows the gravity, the wind and the fuel left when a level has them.
 - **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
-- **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. Changes apply while the rocket is mid-flight.
-- **Brain**: a live map of the rocket's neural network. The 48 sensor inputs are on the left, two layers of 128 neurons in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
+- **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. You can also make the wind swing from side to side, switch gravity between Moon, Mars, Earth and a heavy world, set a fuel limit and turn the pad into a bobbing sea barge. Changes apply while the rocket is mid-flight.
+- **Brain**: a live map of the rocket's neural network. The 52 sensor inputs are on the left, the hidden layers in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
+
+  The **Brain builder** at the bottom picks the number of hidden layers (1 to 4) and neurons per layer (32 to 512); the standard brain is 2 x 128. Growing keeps what it has learned: wider layers get new neurons that start out switched off, and a new layer goes in just before the output and starts out passing signals straight through, so the rocket flies almost exactly as before and learns from there. Fewer layers or fewer neurons need a fresh brain, and it asks you to click twice first. Old Training Replay snapshots keep working whatever size they were.
 - **Creatures**: build a creature and evolve it (see below).
 - **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
 
@@ -50,23 +52,24 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
 You watch the top 10 of the latest generation replay their attempt, with the best one drawn in full. The chart shows the best and average score per generation. The best score never goes down, because the best creatures are always kept.
 
-Each task keeps its own progress. Changing the body starts evolution over, since a new body needs a new brain. On the GPU edition, evolution runs on the graphics card too, so you can turn the population up to a few thousand.
+Each task keeps its own progress. The **Brain** row picks the creature's brain size, from no hidden layer up to 2 x 32 (1 x 12 by default). Changing the body or the brain size starts that task's evolution over, since it needs a new brain. On the GPU edition, evolution runs on the graphics card too, so you can turn the population up to a few thousand.
 
 The physics is simple on purpose: joints are 1 kg points, bones and muscles are springs, and the ground stops joints and grips them with friction. Everything runs 8 physics steps per brain decision, 60 decisions a second.
 
 ## How the rocket sees things
 
-Every step it gets 48 numbers:
+Every step it gets 52 numbers:
 
-- its speed, tilt, spin, position, and the wind
-- where the pad is compared to it, how wide it is and how fast it's moving
+- its speed, tilt, spin, position, the wind right now and which way the wind is changing
+- the gravity, and how much fuel is left
+- where the pad is compared to it, how wide it is and how fast it's moving (sideways and, on a sea barge, up and down)
 - a route arrow pointing along the shortest path to the pad around obstacles, plus how long that path is
 - 16 distance sensors in a circle
 - the position and size of the 4 closest blocks
 
 It controls two things: how hard the engine pushes and which way the engine points.
 
-It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little.
+It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little. On levels with a fuel limit the engine stops when the tank is empty, and fuel left over at touchdown earns a bonus.
 
 Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
 
@@ -79,11 +82,14 @@ Training uses PPO with a curriculum. It has to land 70% of the time on a level b
 | 1 Easy Pad | wide pad close underneath |
 | 2 Pad Anywhere | pad and start spot anywhere |
 | 3 Narrow Pad | pad about 2 m wide |
-| 4 Wind | steady sideways wind |
+| 4 Wind | sideways wind, often swinging from side to side with gusts |
 | 5 Obstacles | 1 to 3 random blocks |
 | 6 Through the Gap | a barrier across the whole level with one hole |
 | 7 Moving Pad | the pad slides back and forth |
-| 8 Everything | all of it mixed together |
+| 8 Other Worlds | Moon (1.6), Mars (3.7), Earth (9.8) or a heavy world (15 m/s²) |
+| 9 Low Fuel | a fuel limit on any of those worlds |
+| 10 Sea Landing | a barge low on the water that bobs and drifts |
+| 11 Everything | all of it mixed together |
 
 ## Training on an NVIDIA GPU (experimental)
 

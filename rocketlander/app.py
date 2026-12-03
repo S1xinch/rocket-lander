@@ -28,7 +28,8 @@ from .creatureview import CreatureScreen
 from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
-from .sim import H, N_RAYS, W, Level, Rocket, RouteMap, ray_distances
+from .ppo import DEFAULT_HIDDEN, can_grow
+from .sim import DT, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
 
 WIN_W, WIN_H = 1000, 820
 PANEL_W = 330
@@ -140,6 +141,9 @@ class App:
         self.update_dismissed = False
         self.update_progress = None
         self.log_status = ""
+        self.brain_plan = None
+        self.confirm_resize = False
+        self.resize_status = ""
 
         self.watch_level_n = 6
         self.replay_level_n = 6
@@ -193,7 +197,7 @@ class App:
     def reload_brain(self):
         path = os.path.join(self.brain, "policy.npz")
         try:
-            pol = NumpyPolicy(path) if os.path.exists(path) else NumpyPolicy.untrained()
+            pol = NumpyPolicy(path) if os.path.exists(path) else NumpyPolicy.untrained(hidden=trainer.brain_shape(self.brain))
         except Exception:
             pol = NumpyPolicy.untrained()
         if self.policy is None:
@@ -280,6 +284,55 @@ class App:
         self.train_log = []
         self.train_status = "Brain reset. The rocket knows nothing again."
         self.start_train_view()
+
+    # ------------------------------------------------------------ brain builder
+    WIDTHS = (32, 64, 128, 256, 512)
+
+    def brain_hidden(self):
+        return tuple(w.shape[1] for w, _ in self.policy.weights[:-1])
+
+    def plan(self):
+        if self.brain_plan is None:
+            h = self.brain_hidden()
+            self.brain_plan = [len(h), min(self.WIDTHS, key=lambda w: abs(w - max(h)))]
+        return self.brain_plan
+
+    def plan_layers(self, d):
+        self.plan()[0] = min(max(self.plan()[0] + d, 1), 4)
+        self.confirm_resize = False
+
+    def plan_width(self, d):
+        i = self.WIDTHS.index(self.plan()[1])
+        self.plan()[1] = self.WIDTHS[min(max(i + d, 0), len(self.WIDTHS) - 1)]
+        self.confirm_resize = False
+
+    def planned_hidden(self):
+        n, w = self.plan()
+        return (w,) * n
+
+    def resize_label(self):
+        new, cur = self.planned_hidden(), self.brain_hidden()
+        if new == cur:
+            return "This is the current brain"
+        if can_grow(cur, new) or not self.brain_meta():
+            return "Grow brain (keeps what it learned)" if self.brain_meta() else "Use this brain"
+        return "Click again: this starts a fresh brain" if self.confirm_resize else "Shrink brain (starts fresh)"
+
+    def apply_resize(self):
+        new, cur = self.planned_hidden(), self.brain_hidden()
+        if new == cur:
+            return
+        if not can_grow(cur, new) and self.brain_meta() and not self.confirm_resize:
+            self.confirm_resize = True
+            return
+        self.confirm_resize = False
+        self.stop_training(wait=True)
+        result = trainer.resize_brain(self.brain, new)
+        self.reload_brain()
+        self.brain_view = BrainView()
+        self.resize_status = {"grown": "Grown. It flies almost exactly as before and learns from here.",
+                              "reset": "New brain at that size. It needs training from the start.",
+                              "same": ""}[result]
 
     def train_level(self):
         return int(self.brain_meta().get("level", 1))
@@ -519,7 +572,7 @@ class App:
             lv.obstacles = [(0.0, 14.0, gx, 14.5), (gx + 3.5, 14.0, W, 14.5)]
             lv.pad_top = min(lv.pad_top, 8.0)
         elif kind == "random":
-            lv2 = make_level(8, self.rng)
+            lv2 = make_level(11, self.rng)
             lv.obstacles, lv.pad_x, lv.pad_top, lv.pad_w = lv2.obstacles, lv2.pad_x, lv2.pad_top, lv2.pad_w
         self.level_changed()
 
@@ -642,6 +695,13 @@ class App:
             sx, _ = self.w2s(x, 0)
             pygame.draw.rect(scr, (150, 158, 170), (sx - 4 if x else sx, area.top, 4, area.height))
         lv = self.level
+        live = next((f.rocket for f in self.flyers if not f.rocket.done), None)
+        t = (live.steps if live else 0) * DT
+        if lv.bob_amp:   # sea: water along the bottom and the barge's hull down into it
+            pygame.draw.rect(scr, (120, 165, 215), self.world_rect((0, 0, W, 0.5)))
+            px0, py0, px1, _ = lv.pad_rect()
+            if py0 > 0.5:
+                pygame.draw.rect(scr, (90, 96, 108), self.world_rect((px0 + 0.2, 0.3, px1 - 0.2, py0)))
         for r in lv.obstacles:
             rect = self.world_rect(r)
             scr.blit(self.stripes, rect.topleft, pygame.Rect(0, 0, rect.w, rect.h))
@@ -654,8 +714,16 @@ class App:
         for k in range(n):
             cx = pr.left + (k + 0.5) * pr.w / n
             pygame.draw.rect(scr, YELLOW, (cx - 4, pr.top + 3, 8, 4))
-        if lv.wind:
-            self.draw_wind(lv.wind)
+        wind = float(wind_at(lv, t)[0])
+        if abs(wind) > 0.05:
+            self.draw_wind(wind)
+        notes = [f"{name} gravity" for name, g in WORLDS.items() if g == lv.gravity and g != G]
+        if lv.wind_amp or lv.gust:
+            notes.append(f"Wind {wind:+.1f}")
+        if lv.fuel and live:
+            notes.append(f"Fuel {max(lv.fuel - live.fuel_used, 0) / lv.fuel * 100:.0f}%")
+        if notes:
+            self.text("   ".join(notes), self.w2s(W - 0.4, 0.6), color=MUTED, anchor="bottomright")
 
     def draw_wind(self, wind):
         t = pygame.time.get_ticks() / 1000
@@ -761,7 +829,7 @@ class App:
                 btns.append(Button((x0 + col * (bw // 2 + 4), y + row * 38, bw // 2 - 4, 32),
                                    f"{n}. {LEVEL_NAMES[n]}", lambda n=n: setlv(n),
                                    toggle=lambda n=n, a=attr: getattr(self, a) == n))
-            y += 4 * 38 + 12
+            y += (len(LEVEL_NAMES) + 1) // 2 * 38 + 12
             if self.screen_name == "watch":
                 btns.append(Button((x0, y, bw, 32), "New layout", self.new_watch_round))
             else:
@@ -793,10 +861,40 @@ class App:
                 for f in self.flyers:
                     f.rocket.level.pad_vx = self.edit_pad_speed
 
-            for label, fn, step in [("Wind", wind, 0.5), ("Pad width", pad_w, 0.2), ("Pad speed", pad_speed, 0.25)]:
+            def swing(d):
+                lv = self.edit
+                lv.wind_amp = round(min(max(lv.wind_amp + d, 0.0), 3.0), 1)
+                lv.gust, lv.wind_period = 0.3 * lv.wind_amp, 6.0
+
+            def gravity(d):
+                gs = list(WORLDS.values())
+                i = gs.index(self.edit.gravity) if self.edit.gravity in gs else 2
+                self.edit.gravity = gs[min(max(i + d, 0), len(gs) - 1)]
+
+            def fuel(d):
+                self.edit.fuel = float(min(max(self.edit.fuel + d, 0.0), 20.0))
+
+            for label, fn, step in [("Wind", wind, 0.5), ("Pad width", pad_w, 0.2), ("Pad speed", pad_speed, 0.25),
+                                    ("Wind swing", swing, 0.5), ("Gravity", gravity, 1), ("Fuel", fuel, 2.0)]:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: f(-s)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: f(s)))
                 y += 38
+
+            def sea():
+                lv = self.edit
+                lv.bob_amp = 0.0 if lv.bob_amp else 0.35
+                lv.pad_dy = 0.0
+                self.launch()
+
+            btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "On" if self.edit.bob_amp else "Off", sea,
+                               toggle=lambda: bool(self.edit.bob_amp)))
+        elif self.screen_name == "brain":
+            y = WIN_H - 210
+            for fn in (self.plan_layers, self.plan_width):
+                btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn: f(-1)))
+                btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn: f(1)))
+                y += 38
+            btns.append(Button((x0, y + 4, bw, 34), self.resize_label, self.apply_resize))
         elif self.screen_name == "creatures":
             btns = self.creatures.panel_buttons(x0, TOP_H + 16, bw)
         elif self.screen_name == "settings":
@@ -900,21 +998,25 @@ class App:
                      f"Connections and biases: {n_params:,}",
                      f"Trained for {m.get('timesteps', 0):,} steps" if m else "Not trained yet",
                      "",
-                     "Left: the 48 numbers it senses. Middle: two layers of 128 neurons. "
-                     "Right: throttle and engine angle.",
+                     f"Left: the {sizes[0]} numbers it senses. Right: throttle and engine angle.",
                      "",
-                     "Dots light up live as one rocket flies. Orange means positive, blue means negative, "
-                     "stronger colour means a bigger value.",
-                     "",
-                     f"Lines are the {EDGES_PER_LAYER} strongest connections per layer: orange pushes up, "
-                     "blue pushes down.",
-                     "",
-                     "Hover any dot to see what it is, what's driving it right now and what it feeds into."]
+                     "Dots light up live as one rocket flies: orange positive, blue negative. Lines are the "
+                     f"{EDGES_PER_LAYER} strongest connections per layer. Hover a dot to see what it is."]
             yy = y + 30
             for line in lines:
                 for chunk in (self.wrap(line, PANEL_W - 32) or [""]):
                     self.text(chunk, (x0, yy), color=INK if yy < y + 100 else MUTED)
                     yy += 20
+            n, w = self.plan()
+            new = self.planned_hidden()
+            work = lambda h: sum(a * b for a, b in zip((sizes[0],) + h, h + (2,)))
+            self.text("Brain builder", (x0, WIN_H - 270), self.f_med)
+            self.text(f"Size: {sum(a * b + b for a, b in zip((sizes[0],) + new, new + (2,))):,} weights, about "
+                      f"{work(new) / work(DEFAULT_HIDDEN):.1f}x the work", (x0, WIN_H - 240), color=MUTED)
+            self.text(f"Hidden layers: {n}", (x0, WIN_H - 204))
+            self.text(f"Neurons per layer: {w}", (x0, WIN_H - 166))
+            for i, chunk in enumerate(self.wrap(self.resize_status, PANEL_W - 32)[:2]):
+                self.text(chunk, (x0, WIN_H - 82 + i * 18), color=GREEN)
         elif name == "watch":
             self.text("Watch the AI", (x0, y), self.f_med)
             self.text(f"Level: {self.watch_level_n}. {LEVEL_NAMES[self.watch_level_n]}", (x0, y + 30))
@@ -944,8 +1046,12 @@ class App:
             self.text(f"Landed {ok} of {n}", (x0, y + 168))
             self.text("Presets", (x0, TOP_H + 330), color=MUTED)
             yy = TOP_H + 404
-            for label, val in [("Wind", f"{self.edit.wind:+.1f}"), ("Pad width", f"{self.edit.pad_w:.1f} m"),
-                               ("Pad speed", f"{self.edit_pad_speed:+.2f} m/s")]:
+            lv = self.edit
+            world = next((n for n, g in WORLDS.items() if g == lv.gravity), f"{lv.gravity:.1f}")
+            for label, val in [("Wind", f"{lv.wind:+.1f}"), ("Pad width", f"{lv.pad_w:.1f} m"),
+                               ("Pad speed", f"{self.edit_pad_speed:+.2f} m/s"), ("Wind swing", f"{lv.wind_amp:.1f}"),
+                               ("Gravity", f"{world} {lv.gravity:g}"),
+                               ("Fuel", f"{lv.fuel:.0f} s" if lv.fuel else "No limit"), ("Sea barge", "")]:
                 self.text(f"{label}: {val}", (x0, yy + 6))
                 yy += 38
         elif name == "creatures":

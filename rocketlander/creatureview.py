@@ -10,7 +10,7 @@ import numpy as np
 import pygame
 
 from . import evolver
-from .creatures import (MAX_JOINTS, MIN_LEN, PRESETS, TASKS, TICK, Body, layer_sizes, random_genomes,
+from .creatures import (BRAINS, MAX_JOINTS, MIN_LEN, PRESETS, TASKS, TICK, Body, layer_sizes, random_genomes,
                         unpack, World)
 from .trainer import stop_background
 
@@ -80,7 +80,8 @@ class CreatureScreen:
     def load_progress(self):
         evo = None
         if not self.body.problems():
-            evo = evolver.load_evolution(self.dir, self.body, self.task_key, self.pop, fresh_ok=False)
+            evo = evolver.load_evolution(self.dir, self.body, self.task_key, self.pop, fresh_ok=False,
+                                         hidden=self.hidden)
         self.info = evolver.snapshot(evo) if evo else None
         self.new_replay()
 
@@ -97,7 +98,8 @@ class CreatureScreen:
         ctx = mp.get_context("spawn")
         self.cmd, self.out = ctx.Queue(), ctx.Queue()
         self.proc = ctx.Process(target=evolver.background,
-                                args=(self.dir, self.task_key, self.pop, self.app.device(), self.cmd, self.out),
+                                args=(self.dir, self.task_key, self.pop, self.app.device(), self.cmd, self.out,
+                                      self.hidden),
                                 daemon=True)
         self.proc.start()
         self.status = "Starting..."
@@ -146,7 +148,7 @@ class CreatureScreen:
         self.replay = None
         if self.body.problems():
             return
-        sizes = layer_sizes(self.body)
+        sizes = layer_sizes(self.body, self.hidden)
         info = self.info
         if info is not None and info["top"].shape[1] == sum(a * b + b for a, b in zip(sizes[:-1], sizes[1:])):
             genomes, fits, gen = info["top"], info["top_fit"], info["gen"]
@@ -319,6 +321,28 @@ class CreatureScreen:
         if was:
             self.start()
 
+    @property
+    def hidden(self):
+        h = tuple(self.app.cfg.get("creature_brain", (12,)))
+        return h if h in BRAINS else (12,)
+
+    def bump_brain(self, d):
+        """Pick a brain size. A different size needs a new brain, so this task's evolution starts over."""
+        i = min(max(BRAINS.index(self.hidden) + d, 0), len(BRAINS) - 1)
+        if BRAINS[i] == self.hidden:
+            return
+        was = self.running()
+        self.stop(wait=True)
+        self.app.cfg["creature_brain"] = list(BRAINS[i])
+        self.app.save_cfg()
+        self.load_progress()
+        if was:
+            self.start()
+
+    def brain_label(self):
+        h = self.hidden
+        return "No hidden layer" if not h else f"{len(h)} x {h[0]}"
+
     def bump_pop(self, d):
         p = self.pop
         step = 50 if (p < 500 or (p == 500 and d < 0)) else 250
@@ -366,6 +390,9 @@ class CreatureScreen:
             y += 84
             btns.append(Button((x0 + bw - 84, y, 38, 28), "-", lambda: self.bump_pop(-1)))
             btns.append(Button((x0 + bw - 40, y, 38, 28), "+", lambda: self.bump_pop(1)))
+            y += 34
+            btns.append(Button((x0 + bw - 84, y, 38, 28), "-", lambda: self.bump_brain(-1)))
+            btns.append(Button((x0 + bw - 40, y, 38, 28), "+", lambda: self.bump_brain(1)))
             btns.append(Button((x0, self.app_h() - 52, bw, 32),
                                lambda: "Click again to wipe this task's progress" if self.confirm_reset
                                else "Reset evolution", self.reset))
@@ -413,9 +440,11 @@ class CreatureScreen:
             yy += 18
         text("Population", (x0, y0 + 294))
         text(f"{self.pop:,}", (x0 + bw - 96, y0 + 294), anchor="topright")
+        text("Brain", (x0, y0 + 328))
+        text(self.brain_label(), (x0 + bw - 96, y0 + 328), anchor="topright")
         info = self.info or {}
         hist = info.get("history", [])
-        yy = y0 + 336
+        yy = y0 + 368
         rows = [("Generations", f"{info.get('gen', 0):,}"),
                 ("Best ever", f"{info['best_ever']:.2f} {t.score}" if hist else "-"),
                 ("Latest best / average", f"{hist[-1][0]:.2f} / {hist[-1][1]:.2f}" if hist else "-")]

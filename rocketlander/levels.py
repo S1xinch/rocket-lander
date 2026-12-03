@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .sim import H, W, Level, PAD_THICK
+from .sim import WORLDS, W, Level
 
 LEVEL_NAMES = {
     1: "Easy Pad",
@@ -13,8 +13,39 @@ LEVEL_NAMES = {
     5: "Obstacles",
     6: "Through the Gap",
     7: "Moving Pad",
-    8: "Everything",
+    8: "Other Worlds",
+    9: "Low Fuel",
+    10: "Sea Landing",
+    11: "Everything",
 }
+
+
+def _wind(rng, lv, base, swing=True):
+    """Wind with a random average, and (sometimes) a swing from side to side plus gusts."""
+    lv.wind = float(rng.uniform(-base, base))
+    if swing and rng.random() < 0.6:
+        lv.wind_amp = float(rng.uniform(0.5, 2.0))
+        lv.wind_period = float(rng.uniform(4.0, 10.0))
+        lv.wind_phase = float(rng.uniform(0, 2 * np.pi))
+        lv.gust = float(rng.uniform(0.0, 0.8))
+
+
+def _world(rng, lv):
+    lv.gravity = float(rng.choice(list(WORLDS.values())))
+
+
+def _fuel(rng, lv):
+    """Enough fuel for a careful landing on this world, but not for hovering about."""
+    lv.fuel = float(3.0 + rng.uniform(5.0, 9.0) * lv.gravity / 9.8)
+
+
+def _sea(rng, lv):
+    """A barge low on the water that bobs and drifts."""
+    _pad(rng, lv, rng.uniform(3.0, 4.0), y_range=(1.2, 2.0))
+    lv.bob_amp = float(rng.uniform(0.15, 0.45))
+    lv.bob_period = float(rng.uniform(3.0, 5.0))
+    lv.bob_phase = float(rng.uniform(0, 2 * np.pi))
+    lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.1, 0.5))
 
 
 def _spawn(rng, lv, x_range=(2.5, W - 2.5), y_range=(23.0, 27.0)):
@@ -81,7 +112,7 @@ def make_level(n: int, rng: np.random.Generator) -> Level:
         _pad(rng, lv, 3.5 if n != 3 else rng.uniform(1.6, 2.2))
         _spawn(rng, lv)
         if n == 4:
-            lv.wind = float(rng.uniform(-2.5, 2.5))
+            _wind(rng, lv, 2.5)
     elif n == 5:
         _pad(rng, lv, rng.uniform(2.2, 3.5))
         _spawn(rng, lv)
@@ -93,16 +124,37 @@ def make_level(n: int, rng: np.random.Generator) -> Level:
         _pad(rng, lv, rng.uniform(2.5, 3.5))
         lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.5, 1.5))
         _spawn(rng, lv)
-    else:
+    elif n == 8:
+        _pad(rng, lv, rng.uniform(2.5, 3.5))
+        _world(rng, lv)
+        _spawn(rng, lv)
+    elif n == 9:
+        _pad(rng, lv, rng.uniform(2.5, 3.5))
+        _world(rng, lv)
+        _fuel(rng, lv)
+        _spawn(rng, lv)
+    elif n == 10:
+        _sea(rng, lv)
+        _spawn(rng, lv)
         if rng.random() < 0.5:
+            _wind(rng, lv, 1.5)
+    else:
+        r = rng.random()
+        if r < 0.25:
+            _sea(rng, lv)
+        elif r < 0.6:
             _gap(rng, lv)
         else:
             _pad(rng, lv, rng.uniform(2.0, 3.5))
         _spawn(rng, lv)
-        if not lv.obstacles:
+        if not lv.obstacles and not lv.bob_amp:
             _blocks(rng, lv, int(rng.integers(0, 3)))
         if rng.random() < 0.5:
-            lv.wind = float(rng.uniform(-2.0, 2.0))
-        if rng.random() < 0.4:
+            _wind(rng, lv, 2.0)
+        if rng.random() < 0.4 and not lv.bob_amp:
             lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.3, 1.0))
+        if rng.random() < 0.5:
+            _world(rng, lv)
+        if rng.random() < 0.4:
+            _fuel(rng, lv)
     return lv

@@ -8,10 +8,14 @@ from __future__ import annotations
 import numpy as np
 
 from .backend import to_host
-from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, G, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
+from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, FUEL_BONUS, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
                   MAX_GIMBAL, MAX_SPIN_ACCEL, MAX_STEPS, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, W, Level,
-                  RouteMap)
+                  RouteMap, bob_at, wind_at)
+
+# per-rocket copies of these Level fields (wind_at and bob_at read them by name off the sim)
+LEVEL_FIELDS = ("wind", "wind_amp", "wind_period", "wind_phase", "gust", "gravity", "fuel",
+                "bob_amp", "bob_period", "bob_phase", "pad_x", "pad_top", "pad_w", "pad_vx")
 
 K_MAX = 6                                   # most blocks any level has, plus slack
 FAR = np.array([1e6, 1e6, 1e6 + 1, 1e6 + 1])  # filler for unused block slots
@@ -39,8 +43,11 @@ class BatchSim:
         z = lambda: xp.zeros(n)
         self.x, self.y, self.vx, self.vy, self.a, self.w = z(), z(), z(), z(), z(), z()
         self.thr, self.gim, self.phi = z(), z(), z()
-        self.wind, self.pad_x, self.pad_top, self.pad_w, self.pad_vx = z(), z(), z(), z(), z()
-        self.pad_lo, self.pad_hi = z(), z()
+        for name in LEVEL_FIELDS:
+            setattr(self, name, z())
+        self.pad_lo, self.pad_hi, self.pad_dy, self.fuel_used = z(), z(), z(), z()
+        self.wind_period += 8.0      # unused slots still need a non-zero period
+        self.bob_period += 4.0
         self.steps = xp.zeros(n, dtype=int)
         self.blocks = xp.tile(self.FAR, (n, K_MAX, 1))
         self.valid = xp.zeros((n, K_MAX), dtype=bool)
@@ -51,8 +58,9 @@ class BatchSim:
 
     # ---------------------------------------------------------------- levels
     def pad_rects(self):
-        return self.xp.stack([self.pad_x - self.pad_w / 2, self.pad_top - PAD_THICK,
-                         self.pad_x + self.pad_w / 2, self.pad_top], axis=1)
+        top = self.pad_top + self.pad_dy
+        return self.xp.stack([self.pad_x - self.pad_w / 2, top - PAD_THICK,
+                              self.pad_x + self.pad_w / 2, top], axis=1)
 
     def all_rects(self):
         """(n, 4 + K_MAX + 1, 4): world bounds, blocks, pad last."""
@@ -86,8 +94,8 @@ class BatchSim:
         """Fresh rockets in several envs at once (one copy to the GPU per field instead of one per rocket)."""
         xp, n = self.xp, len(idxs)
         f = lambda: np.zeros(n)
-        x, y, vx, vy, a = f(), f(), f(), f(), f()
-        wind, pad_x, pad_top, pad_w, pad_vx, lo, hi = f(), f(), f(), f(), f(), f(), f()
+        x, y, vx, vy, a, lo, hi = f(), f(), f(), f(), f(), f(), f()
+        fields = {name: f() for name in LEVEL_FIELDS}
         blocks = np.tile(FAR, (n, K_MAX, 1))
         valid = np.zeros((n, K_MAX), dtype=bool)
         for k, (i, lv, route) in enumerate(zip(idxs, lvs, routes)):
@@ -100,17 +108,20 @@ class BatchSim:
             x[k], y[k] = lv.spawn
             vx[k], vy[k] = lv.spawn_v
             a[k] = lv.spawn_angle
-            wind[k], pad_x[k], pad_top[k], pad_w[k], pad_vx[k] = lv.wind, lv.pad_x, lv.pad_top, lv.pad_w, lv.pad_vx
+            for name, arr in fields.items():
+                arr[k] = getattr(lv, name)
             lo[k], hi[k] = lv.pad_range
             m = len(lv.obstacles)
             if m:
                 blocks[k, :m] = lv.obstacles
                 valid[k, :m] = True
         I = xp.asarray(np.array(idxs))
-        for name, val in (("x", x), ("y", y), ("vx", vx), ("vy", vy), ("a", a), ("wind", wind),
-                          ("pad_x", pad_x), ("pad_top", pad_top), ("pad_w", pad_w), ("pad_vx", pad_vx),
-                          ("pad_lo", lo), ("pad_hi", hi), ("blocks", blocks), ("valid", valid)):
+        for name, val in (("x", x), ("y", y), ("vx", vx), ("vy", vy), ("a", a), ("pad_lo", lo), ("pad_hi", hi),
+                          ("blocks", blocks), ("valid", valid), *fields.items()):
             getattr(self, name)[I] = xp.asarray(val)
+        self.fuel_used[I] = 0.0
+        self.pad_dy[I] = 0.0
+        self.pad_dy[I] = bob_at(self, 0.0, xp)[0][I]
         self.w[I] = 0.0
         self.thr[I] = 0.0
         self.gim[I] = 0.0
@@ -148,10 +159,16 @@ class BatchSim:
         xp = self.xp
         d, _, _ = self.route_query()
         near = xp.exp(-d / 4.0)
-        vrel = xp.hypot(self.vx - self.pad_vx, self.vy)
+        vrel = xp.hypot(self.vx - self.pad_vx, self.vy - self.pad_vy())
         danger = xp.maximum(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * xp.abs(self.a) - 0.5 * xp.abs(self.w)
                 - 3.0 * danger)
+
+    def time(self):
+        return self.steps * DT
+
+    def pad_vy(self):
+        return bob_at(self, self.time(), self.xp)[1]
 
     def body_points(self, pts):
         xp = self.xp
@@ -179,13 +196,17 @@ class BatchSim:
         xp = self.xp
         thr = xp.clip((actions[:, 0] + 1) / 2, 0, 1)
         gim = xp.clip(actions[:, 1], -1, 1) * MAX_GIMBAL
+        limited = self.fuel > 0
+        thr = xp.where(limited, xp.minimum(thr, xp.maximum(self.fuel - self.fuel_used, 0.0) / DT), thr)
+        self.fuel_used += thr * DT
         self.thr, self.gim = thr, gim
+        wind = wind_at(self, self.time(), xp)[0]
         h = DT / SUBSTEPS
         spin = -thr * xp.sin(gim) / xp.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL
         for _ in range(SUBSTEPS):
             T = thr * MAX_THRUST
-            ax = -T * xp.sin(self.a + gim) + self.wind
-            ay = T * xp.cos(self.a + gim) - G
+            ax = -T * xp.sin(self.a + gim) + wind
+            ay = T * xp.cos(self.a + gim) - self.gravity
             alpha = spin - ANG_DAMP * self.w
             self.vx += ax * h
             self.vy += ay * h
@@ -211,6 +232,7 @@ class BatchSim:
                 lv.pad_x, lv.pad_vx = float(px[k]), float(pv[k])
             self._routes(moving)
 
+        self.pad_dy = bob_at(self, (self.steps + 1) * DT, xp)[0]
         self.steps += 1
         reward = -0.05 * thr - 0.03
         result = xp.zeros(self.n, dtype=int)
@@ -227,7 +249,8 @@ class BatchSim:
         px0, px1 = self.pad_x - self.pad_w / 2, self.pad_x + self.pad_w / 2
         legs_on = (legs_x >= px0[:, None]).all(1) & (legs_x <= px1[:, None]).all(1)
         only_legs = ~pad_hit[:, :5].any(1)
-        soft = ((xp.abs(self.vx - self.pad_vx) < SAFE_VX) & (self.vy > -SAFE_VY) &
+        vy = self.vy - self.pad_vy()
+        soft = ((xp.abs(self.vx - self.pad_vx) < SAFE_VX) & (vy > -SAFE_VY) &
                 (xp.abs(self.a) < SAFE_ANGLE) & (xp.abs(self.w) < SAFE_SPIN))
         landed = touched & ~other & legs_on & only_legs & soft
         crashed = touched & ~landed
@@ -235,11 +258,13 @@ class BatchSim:
         result[landed] = LANDED
         if landed.any():
             L = landed
-            soft = (0.6 * (1 - xp.abs(self.vy[L]) / SAFE_VY) + 0.2 * (1 - xp.abs(self.vx[L] - self.pad_vx[L]) / SAFE_VX)
+            soft = (0.6 * (1 - xp.abs(vy[L]) / SAFE_VY) + 0.2 * (1 - xp.abs(self.vx[L] - self.pad_vx[L]) / SAFE_VX)
                     + 0.2 * (1 - xp.abs(self.a[L]) / SAFE_ANGLE))
+            fuel_left = xp.where(self.fuel[L] > 0, xp.maximum(self.fuel[L] - self.fuel_used[L], 0.0)
+                                 / xp.maximum(self.fuel[L], 1e-9), 0.0)
             reward[L] += (100.0 + 20.0 * (1 - xp.abs(self.x[L] - self.pad_x[L]) / (self.pad_w[L] / 2))
-                          + SOFT_BONUS * soft)
-            self.y[landed] = self.pad_top[landed] + LAND_HEIGHT
+                          + SOFT_BONUS * soft + FUEL_BONUS * fuel_left)
+            self.y[landed] = self.pad_top[landed] + self.pad_dy[landed] + LAND_HEIGHT
             self.vx[landed] = self.vy[landed] = self.w[landed] = self.a[landed] = 0.0
         reward[crashed] -= 80.0
         timeout = ~touched & (self.steps >= MAX_STEPS)
@@ -257,11 +282,14 @@ class BatchSim:
         xp = self.xp
         d, gx, gy = self.route_query()
         rays = self.rays(self.all_rects()) / RAY_MAX
+        wind, dwind = wind_at(self, self.time(), xp)
+        fuel = xp.where(self.fuel > 0, xp.maximum(self.fuel - self.fuel_used, 0.0) / xp.maximum(self.fuel, 1e-9), 1.0)
         core = xp.stack([self.vx / 10, self.vy / 10, xp.sin(self.a), xp.cos(self.a), self.w / 3,
-                         self.x / W * 2 - 1, self.y / H * 2 - 1, self.wind / 3,
-                         (self.pad_x - self.x) / 10, (self.pad_top + LAND_HEIGHT - self.y) / 10,
+                         self.x / W * 2 - 1, self.y / H * 2 - 1, wind / 3,
+                         (self.pad_x - self.x) / 10, (self.pad_top + self.pad_dy + LAND_HEIGHT - self.y) / 10,
                          self.pad_vx / 3, self.pad_w / 4, (self.vx - self.pad_vx) / 10,
-                         gx, gy, xp.minimum(d, 60) / 30], axis=1)
+                         gx, gy, xp.minimum(d, 60) / 30,
+                         dwind / 3, self.gravity / 10, fuel, self.pad_vy()], axis=1)
         dist = xp.where(self.valid, self.block_dist(), xp.inf)
         order = xp.argsort(dist, axis=1)[:, :K_OBS]
         b = xp.take_along_axis(self.blocks, order[:, :, None], axis=1)

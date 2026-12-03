@@ -142,7 +142,7 @@ jobs:
       - name: Build GPU edition
         run: |
           $extra = (python tools/gpu_collect_args.py) -split ' '
-          if ($extra -notcontains '--add-binary') { throw "No NVIDIA DLLs found to bundle" }
+          if ($extra -notcontains '--add-data') { throw "No NVIDIA files found to bundle" }
           pyinstaller --noconfirm --onedir --windowed --name RocketLander-GPU --icon assets/icon.ico --add-data "assets;assets" @extra main.py
 
       - name: Check the packaged app can load CuPy
@@ -151,6 +151,8 @@ jobs:
           Get-Content gpuinfo.txt
           if (-not (Select-String -Path gpuinfo.txt -Pattern 'import cupy ok')) { throw "CuPy did not load inside the packaged app" }
           if (Select-String -Path gpuinfo.txt -Pattern 'library folders: 0$') { throw "NVIDIA libraries were not bundled" }
+          if (-not (Select-String -Path gpuinfo.txt -Pattern 'bundled: True')) { throw "CUDA headers were not found inside the packaged app" }
+          if (-not (Select-String -Path gpuinfo.txt -Pattern '-m probe finished')) { throw "The app can't run Python helper modules" }
 
       - name: Zip
         run: Compress-Archive -Path dist\RocketLander-GPU -DestinationPath dist\RocketLander-GPU-windows.zip

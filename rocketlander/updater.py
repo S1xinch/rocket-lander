@@ -1,22 +1,29 @@
-"""Checks GitHub Releases for a newer version and swaps the running .exe in place.
+"""Checks GitHub Releases for a newer version and swaps the running app in place.
 
-Windows lets a running .exe be renamed but not overwritten, so the update does:
-  1. download the new exe next to the current one (RocketLander.new.exe)
-  2. rename the running exe to RocketLander.old.exe
-  3. rename the new exe to the original name and start it
+Windows lets a running .exe be renamed but not overwritten, so the update:
+  1. downloads the new exe next to the current one (RocketLander.new.exe)
+  2. renames the running exe to RocketLander.old.exe
+  3. renames the new exe to the original name and starts it
   4. the new copy deletes RocketLander.old.exe when it starts
+
+macOS: downloads RocketLander-mac.zip, unpacks it with ditto, swaps the .app bundle
+the same way (old one becomes RocketLander.app.old) and reopens it.
 """
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
-from . import EXE_NAME, REPO, __version__
+from . import REPO, __version__
 
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
+IS_MAC = sys.platform == "darwin"
+ASSET = "RocketLander-mac.zip" if IS_MAC else "RocketLander.exe"
 
 
 def is_frozen():
@@ -40,33 +47,40 @@ def check_latest(timeout=8):
     tag = data.get("tag_name", "0.0.0")
     url = None
     for asset in data.get("assets", []):
-        if asset.get("name", "").lower() == EXE_NAME.lower():
+        if asset.get("name", "").lower() == ASSET.lower():
             url = asset.get("browser_download_url")
     return {"version": tag.lstrip("vV"), "url": url, "notes": data.get("body") or "",
             "newer": parse_version(tag) > parse_version(__version__)}
 
 
+def app_path():
+    """The thing to swap: the .exe on Windows, the .app bundle on macOS."""
+    exe = sys.executable
+    if IS_MAC:  # .../RocketLander.app/Contents/MacOS/RocketLander
+        return os.path.dirname(os.path.dirname(os.path.dirname(exe)))
+    return exe
+
+
+def old_path(app):
+    return app + ".old" if IS_MAC else os.path.join(os.path.dirname(app), "RocketLander.old.exe")
+
+
 def cleanup_old():
     if not is_frozen():
         return
-    old = os.path.join(os.path.dirname(sys.executable), "RocketLander.old.exe")
+    old = old_path(app_path())
     try:
-        if os.path.exists(old):
+        if os.path.isdir(old):
+            shutil.rmtree(old)
+        elif os.path.exists(old):
             os.remove(old)
     except OSError:
         pass
 
 
-def install(url, progress=None):
-    """Download and swap in the new exe, then restart. Only works for the packaged exe."""
-    if not is_frozen():
-        raise RuntimeError("Running from source: update with 'git pull' instead.")
-    exe = sys.executable
-    folder = os.path.dirname(exe)
-    new = os.path.join(folder, "RocketLander.new.exe")
-    old = os.path.join(folder, "RocketLander.old.exe")
+def download(url, dest, progress=None):
     req = urllib.request.Request(url, headers={"User-Agent": "RocketLander-updater"})
-    with urllib.request.urlopen(req, timeout=30) as r, open(new, "wb") as f:
+    with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -77,12 +91,37 @@ def install(url, progress=None):
             done += len(chunk)
             if progress and total:
                 progress(done / total)
-    if os.path.getsize(new) < 1_000_000:
-        os.remove(new)
+    if os.path.getsize(dest) < 1_000_000:
+        os.remove(dest)
         raise RuntimeError("Download looks incomplete, update cancelled.")
-    if os.path.exists(old):
-        os.remove(old)
-    os.replace(exe, old)
-    os.replace(new, exe)
-    subprocess.Popen([exe], close_fds=True)
+
+
+def install(url, progress=None):
+    """Download and swap in the new version, then restart. Only works for the packaged app."""
+    if not is_frozen():
+        raise RuntimeError("Running from source: update with 'git pull' instead.")
+    app = app_path()
+    old = old_path(app)
+    folder = os.path.dirname(app)
+    if IS_MAC:
+        tmp = tempfile.mkdtemp(prefix="rocketlander-update-")
+        zipf = os.path.join(tmp, ASSET)
+        download(url, zipf, progress)
+        subprocess.run(["ditto", "-x", "-k", zipf, tmp], check=True)  # keeps symlinks and permissions
+        new = os.path.join(tmp, "RocketLander.app")
+        if not os.path.isdir(new):
+            raise RuntimeError("Update zip has no RocketLander.app in it.")
+        if os.path.exists(old):
+            shutil.rmtree(old)
+        os.replace(app, old)
+        shutil.move(new, app)
+        subprocess.Popen(["open", "-n", app])
+    else:
+        new = os.path.join(folder, "RocketLander.new.exe")
+        download(url, new, progress)
+        if os.path.exists(old):
+            os.remove(old)
+        os.replace(app, old)
+        os.replace(new, app)
+        subprocess.Popen([app], close_fds=True)
     os._exit(0)

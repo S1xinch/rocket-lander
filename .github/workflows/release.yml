@@ -1,4 +1,4 @@
-name: Build exe and release
+name: Build Windows and Mac apps and release
 
 on:
   release:
@@ -55,3 +55,55 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/RocketLander.exe
+
+  mac-app:
+    runs-on: macos-latest   # Apple Silicon runner, so the app is for M1 and newer Macs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+
+      - name: Check tag matches app version
+        if: github.event_name == 'release'
+        run: |
+          APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
+          TAG="${{ github.event.release.tag_name }}"
+          TAG="${TAG#v}"
+          if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
+
+      - name: Self test
+        run: |
+          python main.py --selftest
+          python main.py --train-check 40
+
+      - name: Build app, dmg and update zip
+        run: |
+          pyinstaller --windowed --name RocketLander --icon assets/icon.png \
+            --osx-bundle-identifier io.github.s1xinch.rocketlander \
+            --add-data "assets:assets" main.py
+          ditto -c -k --keepParent dist/RocketLander.app dist/RocketLander-mac.zip
+          mkdir dmg && cp -R dist/RocketLander.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname "Rocket Lander" -srcfolder dmg -ov -format UDZO dist/RocketLander.dmg
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RocketLander-mac
+          path: |
+            dist/RocketLander.dmg
+            dist/RocketLander-mac.zip
+
+      - name: Publish release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/RocketLander.dmg
+            dist/RocketLander-mac.zip

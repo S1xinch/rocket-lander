@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 from . import settings
-from .creatures import PRESETS, TASKS, Body, Evolution
+from .creatures import HIDDEN, PRESETS, TASKS, Body, Evolution
 
 
 def folder():
@@ -32,13 +32,13 @@ def load_body(d):
         return PRESETS["Walker"]()
 
 
-def load_evolution(d, body, task_key, pop, fresh_ok=True):
+def load_evolution(d, body, task_key, pop, fresh_ok=True, hidden=HIDDEN):
     try:
-        return Evolution.load(evo_path(d, task_key), body, TASKS[task_key], pop)
+        return Evolution.load(evo_path(d, task_key), body, TASKS[task_key], pop, hidden)
     except (OSError, ValueError, KeyError):
         if not fresh_ok:
             return None
-        return Evolution(body, TASKS[task_key], pop)
+        return Evolution(body, TASKS[task_key], pop, hidden)
 
 
 def has_progress(d):
@@ -70,9 +70,9 @@ def _pick_xp(device):
         return np, "cpu", f"GPU not usable ({type(e).__name__}), evolving on the CPU."
 
 
-def background(d, task_key, pop, device, cmd_q, out_q):
+def background(d, task_key, pop, device, cmd_q, out_q, hidden=HIDDEN):
     body = load_body(d)
-    evo = load_evolution(d, body, task_key, pop)
+    evo = load_evolution(d, body, task_key, pop, hidden=hidden)
     xp, device, note = _pick_xp(device)
     out_q.put({"type": "started", "device": device, "note": note, **snapshot(evo)})
     path, last_save = evo_path(d, task_key), time.time()

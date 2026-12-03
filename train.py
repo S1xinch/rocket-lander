@@ -24,7 +24,11 @@ def main():
     ap.add_argument("--steps", type=int, default=0, help="stop after this many total steps (0 = forever)")
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--device", choices=["cpu", "gpu"], default="cpu", help="gpu = NVIDIA GPU via CuPy")
+    ap.add_argument("--gpu-check", action="store_true", help="check the GPU simulator matches the CPU one, then exit")
     args = ap.parse_args()
+    if args.gpu_check:
+        from rocketlander import gpucheck
+        raise SystemExit(0 if gpucheck.run() else 1)
     if args.reset:
         reset_brain(args.brain)
     tr = Trainer(args.brain, n_workers=args.workers, device=args.device)

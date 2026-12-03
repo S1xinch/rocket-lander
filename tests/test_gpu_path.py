@@ -110,3 +110,10 @@ def test_fake_gpu_is_strict(fake_gpu):
     with pytest.raises(TypeError):
         a[:] = np.ones(3)
     assert (a + 1.0).sum() == 3.0
+
+
+def test_gpu_check_passes_on_fake_gpu(fake_gpu, monkeypatch):
+    import rocketlander.gpucheck as gc
+    monkeypatch.setattr(gc, "get_xp", backend.get_xp)
+    monkeypatch.setattr(gc, "gpu_status", backend.gpu_status)
+    assert gc.run(log=lambda m: None)

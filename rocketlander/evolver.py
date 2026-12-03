@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import time
 
 import numpy as np
 
 from . import settings
-from .creatures import HIDDEN, PRESETS, TASKS, Body, Evolution
+from .creatures import HIDDEN, PRESETS, TASKS, WORLDS, Body, Evolution
 
 
 def folder():
@@ -21,8 +22,10 @@ def body_path(d):
     return os.path.join(d, "body.json")
 
 
-def evo_path(d, task_key):
-    return os.path.join(d, f"evolution_{task_key}.npz")
+def evo_path(d, task_key, world="earth", shape=False):
+    """One file per task, world and body setting. Earth with a fixed body keeps the pre-v0.8 name."""
+    extra = ("" if world == "earth" else f"_{world}") + ("_body" if shape else "")
+    return os.path.join(d, f"evolution_{task_key}{extra}.npz")
 
 
 def load_body(d):
@@ -32,29 +35,73 @@ def load_body(d):
         return PRESETS["Walker"]()
 
 
-def load_evolution(d, body, task_key, pop, fresh_ok=True, hidden=HIDDEN):
+def load_evolution(d, body, task_key, pop, fresh_ok=True, hidden=HIDDEN, world="earth", shape=False):
     try:
-        return Evolution.load(evo_path(d, task_key), body, TASKS[task_key], pop, hidden)
+        return Evolution.load(evo_path(d, task_key, world, shape), body, TASKS[task_key], pop, hidden, world, shape)
     except (OSError, ValueError, KeyError):
         if not fresh_ok:
             return None
-        return Evolution(body, TASKS[task_key], pop, hidden)
+        return Evolution(body, TASKS[task_key], pop, hidden, world=world, shape=shape)
 
 
 def has_progress(d):
     return bool(glob.glob(os.path.join(d, "evolution_*.npz")))
 
 
-def wipe(d, task_key=None):
-    pattern = f"evolution_{task_key}.npz" if task_key else "evolution_*.npz"
-    for f in glob.glob(os.path.join(d, pattern)):
-        os.remove(f)
+def wipe(d, task_key=None, world="earth", shape=False):
+    """Delete one task's progress (in one world and body setting), or every task's if task_key is None."""
+    files = [evo_path(d, task_key, world, shape)] if task_key else glob.glob(os.path.join(d, "evolution_*.npz"))
+    for f in files:
+        if os.path.exists(f):
+            os.remove(f)
 
 
 def snapshot(evo):
     """What the app needs to show progress and replay the latest generation."""
     return {"gen": evo.gen, "history": list(evo.history), "top": evo.top, "top_fit": evo.top_fit,
-            "best_ever": float(evo.best_fit), "pop": evo.pop}
+            "best_ever": float(evo.best_fit), "best_genome": evo.best_genome, "pop": evo.pop}
+
+
+# ---------------------------------------------------------------- gallery
+def gallery_dir(d):
+    return os.path.join(d, "gallery")
+
+
+def save_to_gallery(d, body, task_key, world, hidden, genome, fitness, gen):
+    """Keep one evolved creature: its body, brain and body genes, and where it evolved."""
+    g = gallery_dir(d)
+    os.makedirs(g, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(g, f"{stamp}.json")
+    i = 1
+    while os.path.exists(path):
+        path = os.path.join(g, f"{stamp}-{i}.json")
+        i += 1
+    entry = {"name": body.name, "body": body.to_dict(), "task": task_key, "world": world, "hidden": list(hidden),
+             "genome": [float(x) for x in genome], "fitness": float(fitness), "gen": int(gen),
+             "saved": time.strftime("%Y-%m-%d %H:%M")}
+    with open(path + ".tmp", "w") as f:
+        json.dump(entry, f)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def gallery(d):
+    """Saved creatures, newest first. Files that can't be read are skipped."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(gallery_dir(d), "*.json")), reverse=True):
+        try:
+            with open(path) as f:
+                e = json.load(f)
+            e["body"] = Body.from_dict(e["body"])
+            if e["task"] not in TASKS or e["world"] not in WORLDS:
+                continue
+            e["genome"] = np.asarray(e["genome"], np.float32)
+            e["hidden"], e["path"] = tuple(e["hidden"]), path
+            out.append(e)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
 
 
 def _pick_xp(device):
@@ -70,12 +117,12 @@ def _pick_xp(device):
         return np, "cpu", f"GPU not usable ({type(e).__name__}), evolving on the CPU."
 
 
-def background(d, task_key, pop, device, cmd_q, out_q, hidden=HIDDEN):
+def background(d, task_key, pop, device, cmd_q, out_q, hidden=HIDDEN, world="earth", shape=False):
     body = load_body(d)
-    evo = load_evolution(d, body, task_key, pop, hidden=hidden)
+    evo = load_evolution(d, body, task_key, pop, hidden=hidden, world=world, shape=shape)
     xp, device, note = _pick_xp(device)
     out_q.put({"type": "started", "device": device, "note": note, **snapshot(evo)})
-    path, last_save = evo_path(d, task_key), time.time()
+    path, last_save = evo_path(d, task_key, world, shape), time.time()
     try:
         while True:
             try:

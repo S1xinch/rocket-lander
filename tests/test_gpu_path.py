@@ -121,7 +121,7 @@ def test_gpu_check_passes_on_fake_gpu(fake_gpu, monkeypatch):
     assert gc.run(log=lambda m: None)
 
 
-@pytest.mark.parametrize("task", ["run", "jump", "climb", "obstacles"])
+@pytest.mark.parametrize("task", ["run", "jump", "climb", "obstacles", "fly", "swim"])
 def test_creatures_on_fake_gpu_match_cpu(fake_gpu, task):
     from rocketlander.creatures import PRESETS, TASKS, evaluate, layer_sizes, random_genomes
     body = PRESETS["Crawler"]()
@@ -131,6 +131,16 @@ def test_creatures_on_fake_gpu_match_cpu(fake_gpu, task):
     gpu = evaluate(body, TASKS[task], g, sizes, fake_gpu)
     assert type(gpu) is np.ndarray
     assert np.allclose(cpu, gpu)
+
+
+def test_bird_with_evolving_body_on_fake_gpu_matches_cpu(fake_gpu):
+    from rocketlander.creatures import PRESETS, TASKS, evaluate, layer_sizes, random_genomes
+    body = PRESETS["Bird"]()
+    sizes = layer_sizes(body)
+    rng = np.random.default_rng(6)
+    g = np.concatenate([random_genomes(4, sizes, rng), rng.normal(0, 1, (4, 2 * len(body.joints)))], axis=1)
+    cpu = evaluate(body, TASKS["fly"], g, sizes, np, gravity=1.62)
+    assert np.allclose(cpu, evaluate(body, TASKS["fly"], g, sizes, fake_gpu, gravity=1.62))
 
 
 def test_evolver_uses_fake_gpu(fake_gpu):

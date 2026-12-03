@@ -10,7 +10,7 @@ There's also a **Creatures** tab: build a creature out of joints, bones and musc
 
 Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest).
 
-**Windows:** get `RocketLander.exe` and run it. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
+**Windows:** get `RocketLander-windows.zip`, unzip it anywhere and run `RocketLander.exe` inside the folder. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
 **Windows with an NVIDIA graphics card:** get `RocketLander-GPU-windows.zip` instead, unzip it anywhere and run `RocketLander-GPU.exe` inside the folder. It's a much bigger download (it carries NVIDIA's libraries) and trains on the graphics card. Settings shows whether it found your card; if it can't use it, it trains on the CPU.
 
@@ -18,7 +18,13 @@ Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/re
 
 ### Updates
 
-When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It downloads the new version, swaps it in place of the old one and reopens, so shortcuts keep working and you never reinstall. Turn on **Install updates automatically** in Settings if you don't want to be asked.
+When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It swaps the new version in place of the old one and reopens, so shortcuts keep working and you never reinstall.
+
+On Windows the update only downloads the files that changed. Each release lists every file in the app with a SHA-256 fingerprint, and the app compares that list with its own files. A typical update is the app's own code, a few MB, instead of the whole download (about 800 MB for the GPU edition, since NVIDIA's libraries rarely change). Every downloaded file is checked against its fingerprint, and nothing is swapped in until all of them have arrived. If anything's off, or the patch would be nearly as big as the whole app, it downloads the full zip instead. The Mac app still downloads the whole app each time.
+
+If you have the older single-file `RocketLander.exe`, its next update moves it to the folder version: a `RocketLander` folder appears next to it, and the old exe is replaced by a `Rocket Lander` shortcut to the new one.
+
+If something goes wrong, **Settings > Open error log** or **Copy error log** gets you the log without hunting for it. Turn on **Install updates automatically** in Settings if you don't want to be asked.
 
 Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.config/RocketLander/settings.json` on Mac. Training progress sits next to it in a `brain` folder, and creatures in a `creatures` folder. Updates never touch either.
 
@@ -111,7 +117,7 @@ python train.py --reset         # start over from nothing
 
 1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`), commit and push.
 2. On GitHub go to **Releases > Draft a new release**, type `v0.2.0` as the tag, pick "Create new tag on publish", and hit **Publish release**. From a terminal, `gh release create v0.2.0 --generate-notes` does the same.
-3. GitHub Actions builds `RocketLander.exe` and `RocketLander-GPU-windows.zip` on Windows and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
+3. GitHub Actions builds `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip` and their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) on Windows, plus the old single-file `RocketLander.exe` so 0.5.x installs can still update, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
 
 The build stops if the tag doesn't match `__version__`, so the app can't end up offering an "update" to the version you're already on.
 
@@ -128,7 +134,7 @@ rocketlander/brainview.py the Brain tab
 rocketlander/creatures.py creature bodies, physics, tasks and the genetic algorithm
 rocketlander/evolver.py  runs evolution in the background and saves it
 rocketlander/creatureview.py the Creatures tab (editor and evolution view)
-rocketlander/updater.py  release check and swapping in the new version
+rocketlander/updater.py  release check, patch updates and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
 rocketlander/trainer.py  worker processes, curriculum, saving
 rocketlander/policy.py   runs a saved brain

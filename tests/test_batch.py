@@ -45,3 +45,17 @@ def test_batch_matches_single_rocket_step_for_step():
             break
     assert done.all()
     assert endings == {"crashed", "timeout", "landed"}
+
+
+def test_flight_time_limit_can_change(monkeypatch):
+    import rocketlander.sim as sim
+    monkeypatch.setattr(sim, "MAX_STEPS", sim.MAX_STEPS)     # put it back afterwards
+    sim.set_max_steps(40)
+    hover = Level(pad_x=15.0, spawn=(5.0, 20.0))
+    hold = np.array([[-(1 - G / MAX_THRUST) * 2 + 1, 0.0, 0.0]])    # throttle that just cancels gravity
+    single, batch = Rocket(copy.deepcopy(hover)), BatchSim(1)
+    batch.set_level(0, copy.deepcopy(hover))
+    for step in range(40):
+        single.step(hold[0])
+        _, res = batch.step(hold)
+    assert single.result == "timeout" and RESULT_NAMES[int(res[0])] == "timeout"

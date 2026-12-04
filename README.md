@@ -75,7 +75,7 @@ It controls three things: how hard the engine pushes, which way the engine point
 
 Brains trained before the side thrusters existed keep working: they get a third output that starts switched off, so they fly exactly as before and learn to use the thrusters from there.
 
-It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little. On levels with a fuel limit the engine stops when the tank is empty, and fuel left over at touchdown earns a bonus.
+It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Flying that doesn't bring it closer along the route (swinging out in an arc, drifting sideways) costs a little per metre, so it learns the most direct path. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little. On levels with a fuel limit the engine stops when the tank is empty, and fuel left over at touchdown earns a bonus.
 
 Measuring "closer" along the route instead of in a straight line matters a lot. Without it, the rocket on the gap level just sits under the ceiling above the pad and never finds the hole.
 

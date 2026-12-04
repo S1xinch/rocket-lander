@@ -10,7 +10,7 @@ import numpy as np
 from . import sim as _sim
 from .backend import to_host
 from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, FUEL_BONUS, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
-                  MAX_GIMBAL, MAX_SPIN_ACCEL, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
+                  MAX_GIMBAL, MAX_SPIN_ACCEL, PATH_COST, PATH_SLACK, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, W, Level,
                   RouteMap, bob_at, wind_at)
 
@@ -43,7 +43,7 @@ class BatchSim:
         self.RAY_IX, self.RAY_IY = xp.asarray(RAY_IX), xp.asarray(RAY_IY)
         z = lambda: xp.zeros(n)
         self.x, self.y, self.vx, self.vy, self.a, self.w = z(), z(), z(), z(), z(), z()
-        self.thr, self.gim, self.phi = z(), z(), z()
+        self.thr, self.gim, self.phi, self.route_d = z(), z(), z(), z()
         for name in LEVEL_FIELDS:
             setattr(self, name, z())
         self.pad_lo, self.pad_hi, self.pad_dy, self.fuel_used = z(), z(), z(), z()
@@ -130,7 +130,8 @@ class BatchSim:
         self.gim[I] = 0.0
         self.steps[I] = 0
         self._routes(idxs)
-        self.phi[I] = self.potential()[I]
+        phi, d = self.potential()
+        self.phi[I], self.route_d[I] = phi[I], d[I]
 
     # ---------------------------------------------------------------- helpers
     def route_query(self):
@@ -165,7 +166,7 @@ class BatchSim:
         vrel = xp.hypot(self.vx - self.pad_vx, self.vy - self.pad_vy())
         danger = xp.maximum(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * xp.abs(self.a) - 0.5 * xp.abs(self.w)
-                - 3.0 * danger)
+                - 3.0 * danger), d
 
     def time(self):
         return self.steps * DT
@@ -285,9 +286,12 @@ class BatchSim:
         reward[timeout] -= 80.0
 
         going = result == NONE
-        phi = self.potential()
-        reward[going] += phi[going] - self.phi[going]
+        phi, d = self.potential()
+        moved = xp.hypot(self.vx, self.vy) * DT
+        wasted = xp.minimum(xp.maximum(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
+        reward[going] += phi[going] - self.phi[going] - PATH_COST * wasted[going]
         self.phi = xp.where(going, phi, self.phi)
+        self.route_d = xp.where(going, d, self.route_d)
         return reward, result
 
     # ---------------------------------------------------------------- what the AI sees

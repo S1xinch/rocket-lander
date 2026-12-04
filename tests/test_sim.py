@@ -45,3 +45,21 @@ def test_route_goes_through_the_gap():
 def test_version_compare():
     assert updater.parse_version("v0.2.0") > updater.parse_version("0.1.9")
     assert updater.parse_version("1.0") == (1, 0, 0)
+
+
+def test_flying_away_from_the_route_costs_but_heading_along_it_does_not(monkeypatch):
+    import copy
+    import rocketlander.sim as sim
+    full = sim.PATH_COST
+
+    def path_cost(vx):
+        lv = Level(pad_x=10.0, spawn=(10.0, 20.0), spawn_v=(vx, -2.0))
+        totals = []
+        for cost in (full, 0.0):
+            monkeypatch.setattr(sim, "PATH_COST", cost)
+            r = Rocket(copy.deepcopy(lv))
+            totals.append(sum(r.step(np.array([0.2, 0.0, 0.0])) for _ in range(20)))
+        return totals[1] - totals[0]
+
+    assert path_cost(3.0) > 0.3           # swinging out sideways: an arc it will have to undo
+    assert path_cost(0.0) < 0.1           # dropping straight down onto the pad: free

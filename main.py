@@ -1,6 +1,11 @@
 import multiprocessing
 import os
 import sys
+import warnings
+
+# keep error.log for real errors: pygame's hello and CuPy's CUDA_PATH guess (the app sets its own) aren't
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+warnings.filterwarnings("ignore", message="CUDA path could not be detected")
 
 
 def _frozen_python_module():

@@ -233,3 +233,8 @@ def test_app_starts_only_one_update_at_a_time(monkeypatch):
         if t is not threading.current_thread() and t.daemon:
             t.join(1)
     assert calls == [1] and a.update_dismissed
+
+
+def test_four_part_versions_order_correctly():
+    from rocketlander.updater import parse_version as v
+    assert v("0.8.1") < v("v0.8.1.1") < v("0.8.2") < v("0.9.0")

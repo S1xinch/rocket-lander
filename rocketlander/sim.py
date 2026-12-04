@@ -45,6 +45,8 @@ MARGIN_X, MARGIN_Y = 0.8, 1.2
 
 SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
 SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, level and without drifting
+PATH_COST = 0.3           # per metre flown that doesn't bring the rocket closer along its route (arcs, detours)
+PATH_SLACK = 0.9          # route distances are measured on a grid, so straight flight shows about 90% as progress
 FUEL_BONUS = 30.0          # extra landing reward for fuel left over, on levels with a fuel limit
 WORLDS = {"Moon": 1.6, "Mars": 3.7, "Earth": G, "Heavy": 15.0}
 
@@ -251,7 +253,7 @@ class Rocket:
         self.fuel_used = 0.0
         lv.pad_dy = float(bob_at(lv, 0.0)[0])
         self.refresh_level()
-        self.phi = self.potential()
+        self.phi, self.route_d = self.potential()
 
     def refresh_level(self):
         """Call after changing the level (moving the pad, adding obstacles)."""
@@ -327,9 +329,10 @@ class Rocket:
         if self.steps >= MAX_STEPS:
             self.done, self.result = True, "timeout"
             return reward - 80.0
-        phi = self.potential()
-        reward += phi - self.phi
-        self.phi = phi
+        phi, d = self.potential()
+        moved = math.hypot(self.vx, self.vy) * DT
+        reward += phi - self.phi - PATH_COST * min(max(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
+        self.phi, self.route_d = phi, d
         return reward
 
     def potential(self):
@@ -338,7 +341,7 @@ class Rocket:
         vrel = math.hypot(self.vx - self.level.pad_vx, self.vy - self.pad_vy())
         danger = max(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * abs(self.a) - 0.5 * abs(self.w)
-                - 3.0 * danger)
+                - 3.0 * danger), d
 
     def pad_vy(self):
         return float(bob_at(self.level, self.steps * DT)[1]) if self.level.bob_amp else 0.0

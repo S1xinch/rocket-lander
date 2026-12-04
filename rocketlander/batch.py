@@ -9,7 +9,7 @@ import numpy as np
 
 from .backend import to_host
 from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, FUEL_BONUS, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
-                  MAX_GIMBAL, MAX_SPIN_ACCEL, MAX_STEPS, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
+                  MAX_GIMBAL, MAX_SPIN_ACCEL, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_STEPS, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, W, Level,
                   RouteMap, bob_at, wind_at)
 
@@ -46,6 +46,7 @@ class BatchSim:
         for name in LEVEL_FIELDS:
             setattr(self, name, z())
         self.pad_lo, self.pad_hi, self.pad_dy, self.fuel_used = z(), z(), z(), z()
+        self.pad_slot = z()          # half-metre slot each moving pad's route map was built for
         self.wind_period += 8.0      # unused slots still need a non-zero period
         self.bob_period += 4.0
         self.steps = xp.zeros(n, dtype=int)
@@ -120,6 +121,7 @@ class BatchSim:
                           ("blocks", blocks), ("valid", valid), *fields.items()):
             getattr(self, name)[I] = xp.asarray(val)
         self.fuel_used[I] = 0.0
+        self.pad_slot[I] = xp.round(self.pad_x[I] * 2) / 2
         self.pad_dy[I] = 0.0
         self.pad_dy[I] = bob_at(self, 0.0, xp)[0][I]
         self.w[I] = 0.0
@@ -196,17 +198,21 @@ class BatchSim:
         xp = self.xp
         thr = xp.clip((actions[:, 0] + 1) / 2, 0, 1)
         gim = xp.clip(actions[:, 1], -1, 1) * MAX_GIMBAL
+        rcs = xp.clip(actions[:, 2], -1, 1) if actions.shape[1] > 2 else xp.zeros(self.n)
         limited = self.fuel > 0
-        thr = xp.where(limited, xp.minimum(thr, xp.maximum(self.fuel - self.fuel_used, 0.0) / DT), thr)
-        self.fuel_used += thr * DT
+        left = xp.maximum(self.fuel - self.fuel_used, 0.0)
+        thr = xp.where(limited, xp.minimum(thr, left / DT), thr)
+        rcs = xp.where(limited & (left - thr * DT <= 0), 0.0, rcs)
+        self.fuel_used += (thr + RCS_FUEL * xp.abs(rcs)) * DT
         self.thr, self.gim = thr, gim
         wind = wind_at(self, self.time(), xp)[0]
         h = DT / SUBSTEPS
-        spin = -thr * xp.sin(gim) / xp.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL
+        spin = -thr * xp.sin(gim) / xp.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - rcs * RCS_SPIN
+        S = rcs * RCS_ACCEL
         for _ in range(SUBSTEPS):
             T = thr * MAX_THRUST
-            ax = -T * xp.sin(self.a + gim) + wind
-            ay = T * xp.cos(self.a + gim) - self.gravity
+            ax = -T * xp.sin(self.a + gim) + S * xp.cos(self.a) + wind
+            ay = T * xp.cos(self.a + gim) + S * xp.sin(self.a) - self.gravity
             alpha = spin - ANG_DAMP * self.w
             self.vx += ax * h
             self.vy += ay * h
@@ -226,15 +232,21 @@ class BatchSim:
             self.pad_vx[b] = -self.pad_vx[b]
             self.pad_x[b] = xp.minimum(xp.maximum(self.pad_x[b], self.pad_lo[b] + self.pad_w[b] / 2),
                                        self.pad_hi[b] - self.pad_w[b] / 2)
-            px, pv = to_host(self.pad_x[m]), to_host(self.pad_vx[m])
-            for k, i in enumerate(moving):
-                lv = self.levels[i]
-                lv.pad_x, lv.pad_vx = float(px[k]), float(pv[k])
-            self._routes(moving)
+            # a route map only changes when its pad crosses into a new half-metre slot (see RouteMap.build)
+            slot = xp.round(self.pad_x[m] * 2) / 2
+            new = slot != self.pad_slot[m]
+            self.pad_slot[m] = slot
+            moved = to_host(m[new])
+            if len(moved):
+                px, pv = to_host(self.pad_x[m[new]]), to_host(self.pad_vx[m[new]])
+                for k, i in enumerate(moved):
+                    lv = self.levels[i]
+                    lv.pad_x, lv.pad_vx = float(px[k]), float(pv[k])
+                self._routes(moved)
 
         self.pad_dy = bob_at(self, (self.steps + 1) * DT, xp)[0]
         self.steps += 1
-        reward = -0.05 * thr - 0.03
+        reward = -0.05 * thr - 0.02 * xp.abs(rcs) - 0.03
         result = xp.zeros(self.n, dtype=int)
 
         # contacts

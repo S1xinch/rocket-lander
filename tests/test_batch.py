@@ -26,10 +26,10 @@ def test_batch_matches_single_rocket_step_for_step():
     for _ in range(600):
         np.testing.assert_allclose(sim.observe()[~done],
                                    np.stack([r.observe() for r in singles])[~done], atol=1e-5)
-        acts = rng.uniform(-1, 1, (len(levels), 2))
+        acts = rng.uniform(-1, 1, (len(levels), 3))     # throttle, engine angle, side thrusters
         acts[:, 0] = np.clip(acts[:, 0] + 0.6, -1, 1)          # enough thrust to fly about
-        acts[n_random] = [2 * G / MAX_THRUST - 1, 0.0]         # exact hover
-        acts[n_random + 1:] = [-1.0, 0.0]                      # engine off, drop onto the pad
+        acts[n_random] = [2 * G / MAX_THRUST - 1, 0.0, 0.0]    # exact hover
+        acts[n_random + 1:] = [-1.0, 0.0, 0.0]               # engine off, drop onto the pad
         rew, res = sim.step(acts)
         for i, r in enumerate(singles):
             if done[i]:

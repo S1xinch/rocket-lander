@@ -37,11 +37,11 @@ def test_incompatible_brain_is_moved_aside(tmp_path):
 
 def test_pooled_layouts_give_each_rocket_the_right_route_map():
     from rocketlander.ppo import Agent
-    from rocketlander.sim import OBS_DIM, RouteMap
+    from rocketlander.sim import ACT_DIM, OBS_DIM, RouteMap
     from rocketlander.trainer import EnvSet
     envs = EnvSet(48, seed=5)
     envs.max_level = 8
-    agent = Agent(OBS_DIM, 2, seed=1)
+    agent = Agent(OBS_DIM, ACT_DIM, seed=1)
     for _ in range(3):
         envs.rollout(agent, 64)
     sim = envs.sim

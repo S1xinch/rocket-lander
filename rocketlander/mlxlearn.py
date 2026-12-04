@@ -162,21 +162,21 @@ def bench(rounds=3):
     import time
 
     from .ppo import Agent
-    from .sim import OBS_DIM
+    from .sim import ACT_DIM, OBS_DIM
     ok, why = available()
     print(f"mlx: {'yes' if ok else 'no'} {why}".strip())
     rng = np.random.default_rng(0)
     n = 8192
     obs = rng.normal(size=(n, OBS_DIM)).astype(np.float32)
-    ref = Agent(OBS_DIM, 2, seed=0)
+    ref = Agent(OBS_DIM, ACT_DIM, seed=0)
     mu, _ = ref.actor.forward(obs)
     act = mu + 0.6 * rng.normal(size=mu.shape).astype(np.float32)
     batch = {"obs": obs, "act": act, "logp": ref.log_prob(act, mu), "adv": rng.normal(size=n),
              "ret": rng.normal(size=n), "obs_next": rng.normal(size=(n, OBS_DIM)), "has_next": np.ones(n)}
     batch = {k: np.asarray(v, np.float32) for k, v in batch.items()}
-    learners = {"numpy": Agent(OBS_DIM, 2, seed=0)}
+    learners = {"numpy": Agent(OBS_DIM, ACT_DIM, seed=0)}
     if ok:
-        learners["mlx"] = MlxLearner(Agent(OBS_DIM, 2, seed=0))
+        learners["mlx"] = MlxLearner(Agent(OBS_DIM, ACT_DIM, seed=0))
     for name, learner in learners.items():
         agent = getattr(learner, "agent", learner)
         agent.caps_scale = 1.0

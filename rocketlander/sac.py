@@ -23,7 +23,7 @@ from .backend import to_host
 from .ppo import MLP, Adam
 from .sim import ACT_DIM, OBS_DIM
 
-GAMMA = 0.99
+GAMMA = 0.995       # same horizon as PPO: at 0.99 hovering until time runs out looked better than trying to land
 TAU = 0.005           # how fast the slow copies of the critics follow the real ones
 LR = 3e-4
 LR_ALPHA = 1e-3       # the temperature has to travel a long way, so it gets a faster rate

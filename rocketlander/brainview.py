@@ -34,7 +34,9 @@ def mix(c, t, base=BG):
 
 
 def rocket_label(k, v):
-    return f"Throttle {int((v + 1) * 50)}%" if k == 0 else f"Engine {v * 100:+.0f}%"
+    if k == 0:
+        return f"Throttle {int((v + 1) * 50)}%"
+    return f"Engine {v * 100:+.0f}%" if k == 1 else f"Side {v * 100:+.0f}%"
 
 
 def sweep(layers, obs, k, m, lo, hi, last="clip", n=120):

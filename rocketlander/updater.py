@@ -28,6 +28,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -243,6 +244,20 @@ def build_patch(manifest, changed, pack_files, staging):
 
 
 OLD_SUFFIX = ".rlold"
+LOCK_WAIT = 15.0      # seconds to keep retrying a file something else has open (usually a virus scanner)
+
+
+def _patient(fn, *args):
+    """Windows antivirus opens freshly unpacked files to scan them, and while it does they can't be moved
+    or renamed (WinError 32). The scan takes a moment, so wait it out instead of failing the update."""
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            return fn(*args)
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.25)
 
 
 def swap_in(new_dir, app_dir, removed=()):
@@ -260,7 +275,7 @@ def swap_in(new_dir, app_dir, removed=()):
                 os.remove(backup)
             except OSError:
                 backup, n = f"{dest}.{n}{OLD_SUFFIX}", n + 1
-        os.replace(dest, backup)
+        _patient(os.replace, dest, backup)
         return backup
 
     files = []
@@ -275,7 +290,7 @@ def swap_in(new_dir, app_dir, removed=()):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             backup = set_aside(dest) if os.path.exists(dest) else None
             done.append((dest, backup, True))
-            shutil.move(os.path.join(new_dir, rel), dest)
+            _patient(shutil.move, os.path.join(new_dir, rel), dest)
         for rel in removed:
             dest = os.path.join(app_dir, safe_rel(rel))
             if os.path.isfile(dest):

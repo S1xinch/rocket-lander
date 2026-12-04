@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from .levels import LEVEL_NAMES, make_level, respawn, set_random_spawn
+from .levels import LEVEL_NAMES, make_level, respawn, set_engine_failures, set_random_spawn
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
@@ -24,10 +24,10 @@ from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .es import CLEAN, ES
 from .sac import SAC
 from . import sim
-from .sim import ACT_DIM, OBS_DIM, RouteMap
+from .sim import ACT_DIM, NEW_INPUTS, OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
-PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6}
+PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6, 12: 0.5}
 PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
@@ -136,6 +136,7 @@ def apply_options(options):
     if options.get("max_steps"):
         sim.set_max_steps(options["max_steps"])
     set_random_spawn(options.get("random_spawn", False))
+    set_engine_failures(options.get("engine_failures", False))
 
 
 def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
@@ -401,7 +402,7 @@ def check_brain(brain_dir):
     path = os.path.join(brain_dir, "policy.npz")
     try:
         with np.load(path) as d:
-            ok = d["w0"].shape[0] == OBS_DIM
+            ok = d["w0"].shape[0] in (OBS_DIM, OBS_DIM - NEW_INPUTS)
     except FileNotFoundError:
         return True
     except Exception:
@@ -411,8 +412,38 @@ def check_brain(brain_dir):
         os.replace(brain_dir, old)
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
     else:
+        add_inputs(brain_dir)
         add_side_thrusters(brain_dir)
     return ok
+
+
+def add_inputs(brain_dir):
+    """Brains from before 0.8.8 lack the last NEW_INPUTS inputs. Give them zero weights so they fly exactly
+    as before and learn to use them from there (the brain, its learning state and its checkpoints)."""
+    path = os.path.join(brain_dir, "policy.npz")
+    with np.load(path) as d:
+        pol = dict(d)
+    if pol["w0"].shape[0] == OBS_DIM:
+        return False
+    pad_rows = lambda a: np.concatenate([a, np.zeros((OBS_DIM - a.shape[0],) + a.shape[1:], a.dtype)])
+    pol["w0"] = pad_rows(pol["w0"])
+    state = os.path.join(brain_dir, "state.npz")
+    if os.path.exists(state):
+        with np.load(state) as d:
+            st = dict(d)
+        critic = 2 * int(pol["n_layers"])          # first critic weight comes right after the actor's
+        for key in ("p", "m", "v"):
+            for i in (0, critic):
+                st[f"{key}{i}"] = pad_rows(st[f"{key}{i}"])
+        np.savez(state, **st)
+    for ck in glob.glob(os.path.join(brain_dir, "checkpoints", "*.npz")):
+        with np.load(ck) as d:
+            c = dict(d)
+        if c["w0"].shape[0] < OBS_DIM:
+            c["w0"] = pad_rows(c["w0"])
+            np.savez_compressed(ck, **c)
+    np.savez_compressed(path, **pol)
+    return True
 
 
 def add_side_thrusters(brain_dir):

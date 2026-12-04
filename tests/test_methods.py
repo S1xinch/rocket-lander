@@ -58,6 +58,14 @@ def test_es_generation_moves_the_brain_and_counts_attempts(tmp_path, monkeypatch
     assert all(np.array_equal(a, b) for a, b in zip(critic, tr.agent.critic.params))
 
 
+def test_landing_rate_window_covers_every_rocket(tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer, "ES_ENVS", {"cpu": 400, "gpu": 400})
+    tr = trainer.Trainer(str(tmp_path), seed=1, method="es", log=lambda *_: None)
+    assert tr.window == 400 and tr.hist[1].maxlen == 400
+    tr = trainer.Trainer(str(tmp_path), seed=1, n_workers=1, log=lambda *_: None)
+    assert tr.window == trainer.PASS_WINDOW
+
+
 def test_sac_learns_saves_and_picks_up_again(tmp_path, monkeypatch):
     import rocketlander.sac as sac
     monkeypatch.setattr(trainer, "SAC_SETUP", {d: dict(envs=16, steps=16, updates=4, batch=64, memory=2000)

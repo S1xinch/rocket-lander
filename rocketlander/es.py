@@ -65,7 +65,7 @@ class ES:
         alive[:n] = True
         outcome = xp.zeros(sim.n, dtype=int)
         steps = 0
-        for _ in range(_sim.MAX_STEPS + 1):
+        for _ in range(_sim.flight_steps() + 1):
             x = sim.observe()[:n]
             last = len(nudged) // 2 - 1
             for i in range(last + 1):

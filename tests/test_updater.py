@@ -238,3 +238,11 @@ def test_app_starts_only_one_update_at_a_time(monkeypatch):
 def test_four_part_versions_order_correctly():
     from rocketlander.updater import parse_version as v
     assert v("0.8.1") < v("v0.8.1.1") < v("0.8.2") < v("0.9.0")
+
+
+def test_newest_release_picks_highest_version_not_githubs_latest():
+    from rocketlander.updater import newest_release
+    rels = [{"tag_name": "v0.8.1"}, {"tag_name": "v0.8.1.1"}, {"tag_name": "v0.9.0", "draft": True},
+            {"tag_name": "v0.9.1", "prerelease": True}, {"tag_name": "v0.8.0"}]
+    assert newest_release(rels)["tag_name"] == "v0.8.1.1"
+    assert newest_release([]) == {}

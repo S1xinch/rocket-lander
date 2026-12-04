@@ -142,11 +142,10 @@ python train.py --method es     # learning method: ppo, es (evolution strategies
 
 ## Putting out a new version
 
-1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`), commit and push.
-2. On GitHub go to **Releases > Draft a new release**, type `v0.2.0` as the tag, pick "Create new tag on publish", and hit **Publish release**. From a terminal, `gh release create v0.2.0 --generate-notes` does the same.
-3. GitHub Actions builds `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip` and their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) on Windows, plus the old single-file `RocketLander.exe` so 0.5.x installs can still update, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS, which takes a few minutes, and attaches them to the release. Everyone's app picks it up next time it opens.
+1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`) in a pull request.
+2. Merge it. That's the go: GitHub Actions sees a version on `main` that has no release yet and builds `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip` and their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) on Windows, plus the old single-file `RocketLander.exe` so 0.5.x installs can still update, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS. Once every build has passed it publishes release `v0.2.0` on that commit, marked as the latest release, with notes listing the merged pull requests. Everyone's app picks it up next time it opens. Merges that don't change the version don't release anything.
 
-The build stops if the tag doesn't match `__version__`, so the app can't end up offering an "update" to the version you're already on.
+Publishing a release by hand (**Releases > Draft a new release**, tag `v0.2.0`, target `main`) still works too; the build then checks the tag matches `__version__` and attaches the files. A version that already has a release is never released twice.
 
 ## Where things are
 

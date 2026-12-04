@@ -1,6 +1,12 @@
 name: Build Windows and Mac apps and release
 
+# Merging a version bump into main releases it: the "version" job sees a version with no tag yet, the builds
+# run, and "publish" makes the release (marked latest, tag on that commit) only once every build passed.
+# Publishing a release by hand still works the old way. A release made here doesn't start this workflow again
+# (GitHub doesn't run workflows for releases its own token makes), and either way a tag that exists is skipped.
 on:
+  push:
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
@@ -9,7 +15,29 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(python3 -c "import re; print(re.search(r'__version__ = \"(.+?)\"', open('rocketlander/__init__.py').read()).group(1))")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "push" ] && ! gh api "repos/${{ github.repository }}/git/ref/tags/v$V" >/dev/null 2>&1; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "New version $V on main: building and releasing it."
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
   windows-exe:
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +120,8 @@ jobs:
             dist/update/*
 
   mac-app:
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     runs-on: macos-latest   # Apple Silicon runner, so the app is for M1 and newer Macs
     steps:
       - uses: actions/checkout@v4
@@ -159,6 +189,8 @@ jobs:
             dist/RocketLander-mac.zip
 
   windows-gpu:
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -227,3 +259,25 @@ jobs:
           files: |
             dist/RocketLander-GPU-windows.zip
             dist/update/*
+
+  publish:
+    needs: [version, windows-exe, mac-app, windows-gpu]
+    if: github.event_name == 'push' && needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          if gh api "repos/${{ github.repository }}/git/ref/tags/v$V" >/dev/null 2>&1; then
+            echo "v$V was released some other way while this was building; leaving it alone."
+            exit 0
+          fi
+          find artifacts -type f | sort
+          # --latest by hand: GitHub doesn't pick four-part versions like 0.8.2.3 as latest on its own
+          gh release create "v$V" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "v$V" --generate-notes --latest $(find artifacts -type f)

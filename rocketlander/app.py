@@ -31,13 +31,16 @@ from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
 from .sim import ACT_DIM, DT, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
 
-WIN_W, WIN_H = 1000, 820
+WINDOW = (1000, 820)      # starting window size, and the smallest the layout fits in
+WIN_W, WIN_H = WINDOW     # the window's real size right now; App.layout() keeps it current
 PANEL_W = 330
 TOP_H = 46
 
 BG = (238, 241, 246)
 GRID_C = (222, 226, 233)
 GRID_DARK = (229, 233, 240)
+OUTSIDE = (226, 230, 237)
+OUTSIDE_DARK = (219, 223, 231)
 INK = (33, 37, 45)
 MUTED = (110, 116, 128)
 YELLOW = (250, 190, 30)
@@ -97,6 +100,7 @@ class Flyer:
 # ---------------------------------------------------------------- app
 class App:
     def __init__(self, selftest=False):
+        os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")   # real pixels, not Windows upscaling
         pygame.init()
         pygame.display.set_caption(f"Rocket Lander {__version__}")
         try:
@@ -104,17 +108,14 @@ class App:
         except (pygame.error, FileNotFoundError):
             pass
         self.cfg = settings.load()
-        # SCALED stretches the fixed-size layout to whatever size the window or screen is, mouse included
-        self.screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.SCALED | pygame.RESIZABLE)
-        if self.cfg.get("fullscreen") and not selftest:
-            pygame.display.toggle_fullscreen()
+        self.selftest = selftest
+        self.open_window()
         self.clock = pygame.time.Clock()
         self.f_small = pygame.font.SysFont("segoeui,arial,helvetica", 15)
         self.f_med = pygame.font.SysFont("segoeui,arial,helvetica", 18, bold=True)
         self.f_big = pygame.font.SysFont("segoeui,arial,helvetica", 34, bold=True)
         self.f_huge = pygame.font.SysFont("segoeui,arial,helvetica", 44, bold=True)
         self.rng = np.random.default_rng()
-        self.selftest = selftest
 
         self.brain = settings.brain_dir()
         brain_ok = trainer.check_brain(self.brain)
@@ -131,13 +132,6 @@ class App:
         self.confirm_reset = False
         self.brain_view = BrainView()
         self.gpu_ok, self.gpu_msg = gpu_status()
-
-        # world view placement
-        avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
-        self.scale = min(avail_w / W, avail_h / H)
-        self.ox = 15 + (avail_w - W * self.scale) / 2
-        self.oy = TOP_H + 15 + (avail_h - H * self.scale) / 2
-        self.stripes = self._make_stripes()
 
         self.screen_name = "train"
         self.update_info = None
@@ -161,6 +155,26 @@ class App:
         updater.cleanup_old()
         if self.cfg["check_updates_on_start"] and not selftest:
             self.check_updates()
+
+    # ------------------------------------------------------------ window
+    def open_window(self, size=None):
+        """Draw at the screen's own resolution: fullscreen fills the monitor, the window can be any size."""
+        if self.cfg.get("fullscreen") and not self.selftest:
+            self.screen = pygame.display.set_mode(pygame.display.get_desktop_sizes()[0], pygame.FULLSCREEN)
+        else:
+            w, h = size or WINDOW
+            self.screen = pygame.display.set_mode((max(w, WINDOW[0]), max(h, WINDOW[1])), pygame.RESIZABLE)
+        self.layout()
+
+    def layout(self):
+        """Fit the world view to the window: as big as the height allows, centred left of the panel."""
+        global WIN_W, WIN_H
+        WIN_W, WIN_H = self.screen.get_size()
+        avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
+        self.scale = min(avail_w / W, avail_h / H)
+        self.ox = 15 + (avail_w - W * self.scale) / 2
+        self.oy = TOP_H + 15 + (avail_h - H * self.scale) / 2
+        self.stripes = self._make_stripes()
 
     # ------------------------------------------------------------ coords
     def w2s(self, x, y):
@@ -690,28 +704,32 @@ class App:
 
     # ------------------------------------------------------------ drawing
     def _make_stripes(self):
-        s = pygame.Surface((1400, 400))
+        w, h = WIN_W, WIN_H       # big enough for any obstacle on screen
+        s = pygame.Surface((w, h))
         s.fill(YELLOW)
-        for x in range(-400, 1400, 22):
-            pygame.draw.polygon(s, BLACK, [(x, 400), (x + 11, 400), (x + 411, 0), (x + 400, 0)])
+        for x in range(-h, w, 22):
+            pygame.draw.polygon(s, BLACK, [(x, h), (x + 11, h), (x + 11 + h, 0), (x + h, 0)])
         return s
 
     def draw_world(self):
         scr = self.screen
         area = pygame.Rect(self.ox, self.oy, W * self.scale, H * self.scale)
+        view = pygame.Rect(0, area.top, WIN_W - PANEL_W, area.height)
+        pygame.draw.rect(scr, OUTSIDE, view)     # wide screens: the backdrop carries on past the walls
         pygame.draw.rect(scr, BG, area)
         step = 2.5
-        for i in range(int(W / step)):
+        i0, i1 = math.floor(self.s2w(0, 0)[0] / step), math.ceil(self.s2w(view.right, 0)[0] / step)
+        for i in range(i0, i1):
             for j in range(int(H / step)):
                 if (i * 7 + j * 3) % 5 == 0:
-                    pygame.draw.rect(scr, GRID_DARK, self.world_rect(
-                        (i * step, j * step, (i + 1) * step, (j + 1) * step)))
-        for i in range(int(W / step) + 1):
+                    pygame.draw.rect(scr, GRID_DARK if 0 <= i < W / step else OUTSIDE_DARK, self.world_rect(
+                        (i * step, j * step, (i + 1) * step, (j + 1) * step)).clip(view))
+        for i in range(i0, i1 + 1):
             x, _ = self.w2s(i * step, 0)
             pygame.draw.line(scr, GRID_C, (x, area.top), (x, area.bottom))
         for j in range(int(H / step) + 1):
             _, y = self.w2s(0, j * step)
-            pygame.draw.line(scr, GRID_C, (area.left, y), (area.right, y))
+            pygame.draw.line(scr, GRID_C, (view.left, y), (view.right, y))
         # side posts
         for x in (0, W):
             sx, _ = self.w2s(x, 0)
@@ -1179,9 +1197,11 @@ class App:
                 self.launch()
             elif e.type == pygame.KEYDOWN and (e.key == pygame.K_F11 or (e.key == pygame.K_ESCAPE
                                                                          and self.cfg.get("fullscreen"))):
-                pygame.display.toggle_fullscreen()
                 self.cfg["fullscreen"] = not self.cfg.get("fullscreen")
                 settings.save(self.cfg)
+                self.open_window()
+            elif e.type == pygame.VIDEORESIZE and not self.cfg.get("fullscreen"):
+                self.open_window(e.size)
         self.buttons = self.panel_buttons()
 
         speed = self.cfg["speed"] if self.screen_name != "replay" else max(2, self.cfg["speed"])

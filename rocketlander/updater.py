@@ -328,10 +328,39 @@ def swap_check(out):
 
 def run_swap(new_dir, app_dir, exe, tmp, removed=()):
     """Swap the new files in, then start the new version and close this one."""
-    swap_in(new_dir, app_dir, removed)
+    try:
+        swap_in(new_dir, app_dir, removed)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        swap_after_exit(new_dir, app_dir, exe, tmp, removed)   # swap_in put everything back first
+        os._exit(0)
     shutil.rmtree(tmp, ignore_errors=True)
     subprocess.Popen([exe], cwd=app_dir, close_fds=True, env=fresh_env())
     os._exit(0)
+
+
+def swap_after_exit(new_dir, app_dir, exe, tmp, removed=()):
+    """Something still has one of the app's files open (WinError 32) even after waiting. Hand the swap to a
+    small script that runs once this app has closed: it ends any copy of the app still running (a leftover
+    background process can hold files), copies the new files over, retrying while anything is still locked,
+    and starts the new version. The update manifest goes in last, so it only records a finished swap."""
+    q = lambda p: '"' + p + '"'
+    lines = ["@echo off", ":wait",
+             f'tasklist /FI "PID eq {os.getpid()}" 2>nul | find "{os.getpid()}" >nul',
+             "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto wait)",
+             f"taskkill /F /IM {q(os.path.basename(exe))} >nul 2>&1",
+             f"robocopy {q(new_dir)} {q(app_dir)} /E /MOVE /XF {LOCAL_MANIFEST} /R:60 /W:1 /NFL /NDL /NJH /NJS /NP >nul"]
+    lines += [f"del /f /q {q(os.path.join(app_dir, safe_rel(r)))} >nul 2>&1" for r in removed]
+    if os.path.exists(os.path.join(new_dir, LOCAL_MANIFEST)):
+        lines.append(f"move /y {q(os.path.join(new_dir, LOCAL_MANIFEST))} {q(os.path.join(app_dir, LOCAL_MANIFEST))} >nul")
+    lines += [f'start "" /d {q(app_dir)} {q(exe)}', f"rmdir /s /q {q(tmp)} >nul 2>&1"]
+    script = os.path.join(tempfile.gettempdir(), f"rocketlander-swap-{os.getpid()}.cmd")
+    with open(script, "w") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(["cmd", "/c", script], close_fds=True, env=fresh_env(), creationflags=flags)
+    return script
 
 
 def fetch_manifest(info, tmp):

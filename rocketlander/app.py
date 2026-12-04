@@ -103,13 +103,16 @@ class App:
             pygame.display.set_icon(pygame.image.load(settings.resource("assets", "icon.png")))
         except (pygame.error, FileNotFoundError):
             pass
-        self.screen = pygame.display.set_mode((WIN_W, WIN_H))
+        self.cfg = settings.load()
+        # SCALED stretches the fixed-size layout to whatever size the window or screen is, mouse included
+        self.screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.SCALED | pygame.RESIZABLE)
+        if self.cfg.get("fullscreen") and not selftest:
+            pygame.display.toggle_fullscreen()
         self.clock = pygame.time.Clock()
         self.f_small = pygame.font.SysFont("segoeui,arial,helvetica", 15)
         self.f_med = pygame.font.SysFont("segoeui,arial,helvetica", 18, bold=True)
         self.f_big = pygame.font.SysFont("segoeui,arial,helvetica", 34, bold=True)
         self.f_huge = pygame.font.SysFont("segoeui,arial,helvetica", 44, bold=True)
-        self.cfg = settings.load()
         self.rng = np.random.default_rng()
         self.selftest = selftest
 
@@ -118,6 +121,7 @@ class App:
         self.policy = None
         self.reload_brain()
         self.train_proc = None
+        self.train_method = None     # the method the running trainer uses
         self.train_cmd = None
         self.train_out = None
         self.train_status = "Not training" if brain_ok else "This version's rocket sees differently, so your old brain was moved aside. Training starts fresh."
@@ -185,6 +189,10 @@ class App:
     def goto(self, key):
         if self.screen_name in ("train", "brain") and key not in ("train", "brain"):
             self.reload_brain()
+        if self.screen_name == "settings" and key != "settings" and self.training() \
+                and self.train_method != self.cfg.get("train_method", "ppo"):
+            self.stop_training(wait=True)    # the learning method changed: switch now, not next time
+            self.start_training()
         self.screen_name = key
         self.drag = None
         {"train": self.start_train_view, "watch": self.start_watch, "replay": self.start_replay,
@@ -223,6 +231,7 @@ class App:
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
                                             self.device(), self.cfg.get("train_method", "ppo")))
         self.train_proc.start()
+        self.train_method = self.cfg.get("train_method", "ppo")
         self.train_status = "Starting..."
 
     def device(self):
@@ -1010,8 +1019,10 @@ class App:
                 yy += 22
             yy += 10
             for line in self.train_log[-4:]:
-                self.text(line, (x0, yy), color=GREEN)
-                yy += 20
+                for chunk in self.wrap(line, PANEL_W - 32):
+                    if yy < WIN_H - 76:          # stop above the Reset brain button
+                        self.text(chunk, (x0, yy), color=GREEN)
+                    yy += 20
             if not m:
                 for i, chunk in enumerate(self.wrap("The rocket hasn't learned anything yet. Press Start training "
                                                     "and watch: it will crash a lot before it figures it out.", PANEL_W - 32)):
@@ -1088,7 +1099,7 @@ class App:
             self.creatures.draw_panel(x0, y, PANEL_W - 32)
         elif name == "settings":
             self.text("Settings", (x0, y), self.f_med)
-            self.text(f"Version {__version__}", (x0, y + 30), color=MUTED)
+            self.text(f"Version {__version__}   F11: fullscreen", (x0, y + 30), color=MUTED)
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
@@ -1100,7 +1111,7 @@ class App:
             tw = self.cfg.get("train_workers", 0)
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
-            for i, chunk in enumerate(self.wrap(gpu_line + " Changes apply next time training starts.", PANEL_W - 32)):
+            for i, chunk in enumerate(self.wrap(gpu_line + " The device changes next time training starts. A new learning method takes over when you leave Settings.", PANEL_W - 32)):
                 self.text(chunk, (x0, TOP_H + 446 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
@@ -1165,6 +1176,11 @@ class App:
                 self.creatures.mouse_up()
             elif e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE and self.screen_name == "sandbox":
                 self.launch()
+            elif e.type == pygame.KEYDOWN and (e.key == pygame.K_F11 or (e.key == pygame.K_ESCAPE
+                                                                         and self.cfg.get("fullscreen"))):
+                pygame.display.toggle_fullscreen()
+                self.cfg["fullscreen"] = not self.cfg.get("fullscreen")
+                settings.save(self.cfg)
         self.buttons = self.panel_buttons()
 
         speed = self.cfg["speed"] if self.screen_name != "replay" else max(2, self.cfg["speed"])

@@ -76,3 +76,14 @@ def test_sac_learns_saves_and_picks_up_again(tmp_path, monkeypatch):
     for a, b in zip(tr.sac.q[0].params, again.sac.q[0].params):
         assert np.array_equal(a, b)
     assert np.array_equal(tr.sac.log_std, again.sac.log_std)
+
+
+def test_sac_critics_that_dont_fit_say_why(tmp_path):
+    from rocketlander.sac import SAC
+    small = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
+    small.save(str(tmp_path / "sac.npz"))
+    big = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(32,), seed=1), np.random.default_rng(0), 10, 4, 1)
+    assert "(55, 16)" in big.load(str(tmp_path / "sac.npz"))
+    assert small.load(str(tmp_path / "sac.npz")) == ""
+    (tmp_path / "bad.npz").write_bytes(b"not a zip")
+    assert small.load(str(tmp_path / "bad.npz"))

@@ -29,6 +29,7 @@ LR = 3e-4
 LR_ALPHA = 1e-3       # the temperature has to travel a long way, so it gets a faster rate
 BOUND = 1.0           # penalty for actor outputs outside [-1, 1], where clipping hides them from the critics
 WARMUP = 10_000       # steps in memory before learning starts
+CRITIC_WARMUP = 5_000 # fresh critics learn alone this many steps first, so they can't wreck a brain that already flies
 TARGET_ENTROPY = -float(ACT_DIM)
 
 
@@ -54,6 +55,7 @@ class SAC:
         self.mem = {"obs": f(OBS_DIM), "act": f(ACT_DIM), "rew": f(), "next": f(OBS_DIM), "done": f()}
         self.size = self.ptr = 0
         self.obs = None
+        self.actor_wait = CRITIC_WARMUP      # set to 0 when saved critics are loaded
 
     # ---------------------------------------------------------------- saving
     def state(self):
@@ -67,21 +69,23 @@ class SAC:
         os.replace(tmp, path)
 
     def load(self, path):
-        """Pick up the critics from last time. Returns False (and keeps fresh ones) if they don't fit this brain."""
+        """Pick up the critics from last time. Returns "" if it worked, else why not (and keeps fresh ones)."""
         xp = self.xp
         try:
             with np.load(path) as d:
                 nets = self.q + self.q_slow
                 pairs = [(p, d[f"q{k}_{i}"]) for k, q in enumerate(nets) for i, p in enumerate(q.params)]
-                if any(p.shape != v.shape for p, v in pairs):
-                    return False
+                bad = [(p.shape, v.shape) for p, v in pairs if p.shape != v.shape]
+                if bad:
+                    return f"they were {bad[0][1]} where this brain needs {bad[0][0]}"
                 for p, v in pairs:
                     p[...] = xp.asarray(v)
                 self.log_std[...] = xp.asarray(d["log_std"])
                 self.log_alpha[...] = xp.asarray(d["log_alpha"])
-            return True
-        except (OSError, KeyError, ValueError):
-            return False
+            self.actor_wait = 0
+            return ""
+        except Exception as e:      # a damaged file just means fresh critics
+            return f"{type(e).__name__}: {e}"
 
     # ---------------------------------------------------------------- flying
     def randn(self, shape):
@@ -146,6 +150,10 @@ class SAC:
             q_loss += float((err ** 2).mean())
             grads += net.backward(acts, (err / B)[:, None])
         self.opt_q.step(self.q[0].params + self.q[1].params, grads)
+        self.soft_update()
+        if self.actor_wait > 0:
+            self.actor_wait -= 1
+            return {"q_loss": q_loss / 2, "alpha": alpha, "entropy": entropy, "critics_warming_up": self.actor_wait}
 
         # actor: towards actions the critics rate highly, staying inside the limits
         mu, a_acts = self.actor.forward(obs)
@@ -167,12 +175,13 @@ class SAC:
 
         # temperature: more randomness if it's below the target, less if above
         self.opt_alpha.step([self.log_alpha], [xp.full(1, alpha * (entropy - TARGET_ENTROPY), dtype=np.float32)])
+        return {"q_loss": q_loss / 2, "q": float(xp.minimum(q1, q2).mean()), "alpha": alpha, "entropy": entropy}
 
+    def soft_update(self):
         for q, s in zip(self.q, self.q_slow):
             for p_s, p in zip(s.params, q.params):
                 p_s *= 1 - TAU
                 p_s += TAU * p
-        return {"q_loss": q_loss / 2, "q": float(xp.minimum(q1, q2).mean()), "alpha": alpha, "entropy": entropy}
 
     def train(self, envs, n_steps):
         """Fly every rocket n_steps, then learn. Returns (steps flown, [(level, result)], stats)."""

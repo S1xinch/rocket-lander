@@ -630,6 +630,7 @@ class App:
         self.updating = True
         self.update_dismissed = True    # the banner's button would start another download
         self.stop_training(wait=True)   # save progress and don't leave a trainer running behind the restart
+        self.creatures.stop(wait=True)  # same for creature evolution: a running process can hold the app's files
 
         def work():
             try:

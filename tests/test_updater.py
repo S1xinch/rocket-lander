@@ -263,3 +263,21 @@ def test_swap_waits_for_a_virus_scan_to_let_go(tmp_path, monkeypatch):
     updater.swap_in(new, app)
     assert open(os.path.join(app, "_internal", "a.pyd"), "rb").read() == b"a2"
     assert open(os.path.join(app, "RocketLander.exe"), "rb").read() == b"exe2"
+
+
+def test_locked_file_hands_the_swap_to_a_script_after_exit(tmp_path, monkeypatch):
+    app = make_app(str(tmp_path / "app"), "RocketLander.exe", {"_internal/a.pyd": b"a1"})
+    new = make_app(str(tmp_path / "new"), "RocketLander.exe", {"RocketLander.exe": b"exe2"})
+    open(os.path.join(new, updater.LOCAL_MANIFEST), "w").write("{}")
+    started = []
+    monkeypatch.setattr(updater, "swap_in", lambda *a: (_ for _ in ()).throw(PermissionError(32, "in use")))
+    monkeypatch.setattr(updater.os, "name", "nt")
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    monkeypatch.setattr(updater.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    exe = os.path.join(app, "RocketLander.exe")
+    with pytest.raises(SystemExit):
+        updater.run_swap(new, app, exe, str(tmp_path / "tmp"), removed=["_internal/old.pyd"])
+    assert started[0][:2] == ["cmd", "/c"]
+    script = open(started[0][2]).read()
+    assert "robocopy" in script and "taskkill" in script and "old.pyd" in script
+    assert script.index("robocopy") < script.index(updater.LOCAL_MANIFEST + '"') < script.index("start ")

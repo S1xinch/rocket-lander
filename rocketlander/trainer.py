@@ -21,8 +21,9 @@ from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
-from .es import ES
+from .es import CLEAN, ES
 from .sac import SAC
+from . import sim
 from .sim import ACT_DIM, OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
@@ -128,7 +129,9 @@ class EnvSet:
                 "has_next": flat(1.0 - done_buf)}, episodes
 
 
-def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
+def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, max_steps=None):
+    if max_steps:
+        sim.set_max_steps(max_steps)
     envs = EnvSet(n_envs, seed)
     agent = Agent(OBS_DIM, ACT_DIM, hidden, seed=seed)
     while True:
@@ -145,8 +148,10 @@ def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
 # ---------------------------------------------------------------- learner
 class Trainer:
     def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu",
-                 mlx=True, method="ppo"):
+                 mlx=True, method="ppo", max_steps=None):
         self.brain = brain_dir
+        if max_steps:
+            sim.set_max_steps(max_steps)
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
         if device == "gpu" and not gpu_status()[0]:
@@ -195,7 +200,7 @@ class Trainer:
         self.learn_times = []     # first rounds: try MLX and the CPU, then keep whichever learns faster
         # thousands of rockets finish 150 flights a level in a blink, so the rate would only show the latest
         # handful and jump about; let the window cover at least one round of every rocket
-        self.window = max(PASS_WINDOW, self.rockets())
+        self.window = max(PASS_WINDOW, self.rockets() // (CLEAN if self.method == "es" else 1))
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=self.window))
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)
@@ -259,7 +264,8 @@ class Trainer:
         ctx = mp.get_context("spawn")
         for i in range(self.n_workers):
             a, b = ctx.Pipe()
-            p = ctx.Process(target=_worker, args=(b, self.envs_per_worker, self.seed * 100 + i, self.agent.hidden),
+            p = ctx.Process(target=_worker, args=(b, self.envs_per_worker, self.seed * 100 + i, self.agent.hidden,
+                                                    sim.MAX_STEPS),
                             daemon=True)
             p.start()
             self.workers.append((p, a))
@@ -503,10 +509,10 @@ def stop_background(proc, cmd_q, out_q, timeout=20):
     return msgs
 
 
-def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo"):
+def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", max_steps=None):
     """Runs in its own process while the app shows live progress."""
     msgs = []
-    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device, method=method)
+    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device, method=method, max_steps=max_steps)
     try:
         tr.start_workers()
     except RuntimeError as e:

@@ -2,7 +2,7 @@ import os
 
 import numpy as np
 
-from rocketlander import trainer
+from rocketlander import es, trainer
 from rocketlander.levels import make_level
 from rocketlander.ppo import MLP, Agent
 from rocketlander.sim import ACT_DIM, OBS_DIM, Level, Rocket
@@ -53,15 +53,15 @@ def test_es_generation_moves_the_brain_and_counts_attempts(tmp_path, monkeypatch
     before = [p.copy() for p in tr.agent.actor.params]
     critic = [p.copy() for p in tr.agent.critic.params]
     tr.iterate()
-    assert tr.progress["episodes"] == 20 and tr.progress["timesteps"] > 0
+    assert tr.progress["episodes"] == 20 // es.CLEAN and tr.progress["timesteps"] > 0   # only un-nudged rockets count
     assert any(not np.array_equal(a, b) for a, b in zip(before, tr.agent.actor.params))
     assert all(np.array_equal(a, b) for a, b in zip(critic, tr.agent.critic.params))
 
 
 def test_landing_rate_window_covers_every_rocket(tmp_path, monkeypatch):
-    monkeypatch.setattr(trainer, "ES_ENVS", {"cpu": 400, "gpu": 400})
+    monkeypatch.setattr(trainer, "ES_ENVS", {"cpu": 4000, "gpu": 4000})
     tr = trainer.Trainer(str(tmp_path), seed=1, method="es", log=lambda *_: None)
-    assert tr.window == 400 and tr.hist[1].maxlen == 400
+    assert tr.window == 4000 // es.CLEAN and tr.hist[1].maxlen == tr.window
     tr = trainer.Trainer(str(tmp_path), seed=1, n_workers=1, log=lambda *_: None)
     assert tr.window == trainer.PASS_WINDOW
 

@@ -11,12 +11,14 @@ import glob
 import json
 import multiprocessing as mp
 import os
+import sys
 import time
 
 import numpy as np
 
 from .levels import LEVEL_NAMES, make_level, respawn
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
+from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .sim import OBS_DIM, RouteMap
@@ -33,6 +35,7 @@ GPU_UPDATE = dict(epochs=5, minibatch=2048, target_kl=0.01)   # self-adjusting l
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
+MLX_TRIAL_CPU_ROUND = 2   # on a Mac, learning round 2 runs on the CPU and round 3 on the GPU, to compare speeds
 
 
 # ---------------------------------------------------------------- rollouts
@@ -130,7 +133,8 @@ def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
 
 # ---------------------------------------------------------------- learner
 class Trainer:
-    def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu"):
+    def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu",
+                 mlx=True):
         self.brain = brain_dir
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
@@ -159,6 +163,14 @@ class Trainer:
                          "updates": 0, "hist": {}, "next_ckpt": 0}
         self.lock = None
         self.load()
+        self.learner = None       # on an Apple Silicon Mac the learning maths runs on its GPU with MLX
+        if device == "cpu" and mlx:
+            ok, why = mlxlearn.available()
+            if ok:
+                self.learner = mlxlearn.MlxLearner(self.agent)
+            elif sys.platform == "darwin":
+                log(f"Apple GPU not usable for learning ({why}) - learning on the CPU.")
+        self.learn_times = []     # first rounds: try MLX and the CPU, then keep whichever learns faster
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=PASS_WINDOW))
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)
@@ -262,7 +274,28 @@ class Trainer:
             self.agent.caps_scale = min(1.0, (p["timesteps"] - p["caps_from"]) / 2e6)
         else:
             self.agent.caps_scale = 0.0
-        stats = self.agent.update(batch, **self.update_kw)
+        t_learn = time.time()
+        trial = len(self.learn_times)
+        use_mlx = self.learner is not None and trial != MLX_TRIAL_CPU_ROUND
+        stats = None
+        if use_mlx:
+            try:
+                stats = self.learner.update(batch, **self.update_kw)
+            except Exception as e:      # the weights only change once a round succeeds, so carry on without it
+                self.log(f"Apple GPU learning failed ({type(e).__name__}: {e}) - learning on the CPU instead.")
+                self.learner = None
+        if stats is None:
+            stats = self.agent.update(batch, **self.update_kw)
+        if self.learner is not None and trial <= MLX_TRIAL_CPU_ROUND + 1:
+            self.learn_times.append(time.time() - t_learn)
+            if trial == MLX_TRIAL_CPU_ROUND + 1:
+                cpu, gpu = self.learn_times[MLX_TRIAL_CPU_ROUND], self.learn_times[-1]
+                if cpu <= gpu:
+                    self.learner = None
+                    self.log(f"The CPU learns faster than the Apple GPU here ({cpu:.2f} s vs {gpu:.2f} s a round),"
+                             " so learning stays on the CPU.")
+                else:
+                    self.log(f"Learning on the Apple GPU: {gpu:.2f} s a round instead of {cpu:.2f} s on the CPU.")
         n = len(batch["obs"])
         p["timesteps"] += n
         p["updates"] += 1
@@ -399,7 +432,8 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu"):
     except RuntimeError as e:
         out_q.put({"type": "error", "msg": str(e)})
         return
-    out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "device": tr.device, "meta": tr.meta(),
+    out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "device": tr.device, "mlx": bool(tr.learner),
+               "meta": tr.meta(),
                "log": msgs[:]})
     msgs.clear()
     try:
@@ -411,7 +445,7 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu"):
             if cmd == "stop":
                 break
             tr.iterate()
-            out_q.put({"type": "update", "meta": tr.meta(), "sps": tr.sps,
+            out_q.put({"type": "update", "meta": tr.meta(), "sps": tr.sps, "mlx": bool(tr.learner),
                        "weights": tr.agent.actor_weights(), "log": msgs[:]})
             msgs.clear()
     finally:

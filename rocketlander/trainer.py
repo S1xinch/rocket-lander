@@ -21,7 +21,9 @@ from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
-from .sim import OBS_DIM, RouteMap
+from .es import ES
+from .sac import SAC
+from .sim import ACT_DIM, OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
 PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6}
@@ -29,9 +31,17 @@ PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
 BATCH_TARGET = 8192       # steps per learning round, whatever the number of processes (bigger rounds learn slower)
-GPU_ENVS = 512            # NVIDIA GPU mode: many rockets at once...
+GPU_ENVS = 512            # NVIDIA GPU mode: many rockets at once (more made PPO learn less per step, see README)...
 GPU_ROLLOUT_STEPS = 32    # ...in bursts long enough to see landings coming; a learning round stays ~16k steps
 GPU_UPDATE = dict(epochs=5, minibatch=2048, target_kl=0.01)   # self-adjusting learning rate
+METHODS = {"ppo": "PPO", "es": "Evolution", "sac": "SAC"}
+# ES: rockets per generation (in mirrored pairs). SAC: rockets, steps each between learning, learning
+# steps per round, samples per learning step and replay memory size.
+ES_ENVS = {"cpu": 256, "gpu": 4096}
+ES_FLOATS = 150_000_000   # ES keeps a nudged brain copy per rocket; fewer rockets for big brains so it fits in memory
+# Both reuse each remembered step about 64 times; fewer learning steps than that only taught it to hover.
+SAC_SETUP = {"cpu": dict(envs=16, steps=32, updates=128, batch=256, memory=300_000),
+             "gpu": dict(envs=2048, steps=8, updates=256, batch=4096, memory=1_000_000)}
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
@@ -87,7 +97,7 @@ class EnvSet:
     def rollout(self, agent, n_steps):
         E, xp = self.sim.n, self.xp
         z = lambda *shape: xp.zeros((n_steps, E) + shape, dtype=np.float32)
-        obs_buf, next_buf, act_buf = z(OBS_DIM), z(OBS_DIM), z(2)
+        obs_buf, next_buf, act_buf = z(OBS_DIM), z(OBS_DIM), z(ACT_DIM)
         logp_buf, val_buf, rew_buf, done_buf = z(), z(), z(), z()
         episodes = []
         obs = self.sim.observe()
@@ -119,7 +129,7 @@ class EnvSet:
 
 def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
     envs = EnvSet(n_envs, seed)
-    agent = Agent(OBS_DIM, 2, hidden, seed=seed)
+    agent = Agent(OBS_DIM, ACT_DIM, hidden, seed=seed)
     while True:
         msg = conn.recv()
         if msg is None:
@@ -134,7 +144,7 @@ def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN):
 # ---------------------------------------------------------------- learner
 class Trainer:
     def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu",
-                 mlx=True):
+                 mlx=True, method="ppo"):
         self.brain = brain_dir
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
@@ -148,8 +158,9 @@ class Trainer:
                 device = "cpu"
         self.device = device
         self.xp = get_xp(device)
-        if device == "gpu":
-            n_workers = 1          # one process drives the GPU
+        self.method = method if method in METHODS else "ppo"
+        if device == "gpu" or self.method != "ppo":
+            n_workers = 1          # one process drives the GPU; ES and SAC fly one big batch in one process
         if n_workers is None:
             n_workers = max(1, min((os.cpu_count() or 2) - 1, 32))
         self.n_workers = n_workers
@@ -157,14 +168,23 @@ class Trainer:
         self.envs_per_worker = envs_per_worker or max(2, -(-BATCH_TARGET // (n_workers * ROLLOUT_STEPS)))
         self.seed = seed if seed is not None else int(time.time()) % 100000
         check_brain(brain_dir)
-        self.agent = Agent(OBS_DIM, 2, brain_shape(brain_dir), seed=self.seed, xp=self.xp)
+        self.agent = Agent(OBS_DIM, ACT_DIM, brain_shape(brain_dir), seed=self.seed, xp=self.xp)
         self.update_kw = dict(GPU_UPDATE) if device == "gpu" else {}
         self.progress = {"timesteps": 0, "episodes": 0, "landings": 0, "level": 1,
                          "updates": 0, "hist": {}, "next_ckpt": 0}
         self.lock = None
         self.load()
+        self.es = self.sac = None
+        rng = np.random.default_rng(self.seed)
+        if self.method == "es":
+            self.es = ES(self.agent, rng)
+        elif self.method == "sac":
+            setup = SAC_SETUP[device]
+            self.sac = SAC(self.agent, rng, setup["memory"], setup["batch"], setup["updates"], seed=self.seed)
+            if os.path.exists(self.sac_path()) and not self.sac.load(self.sac_path()):
+                log("SAC's critics didn't fit this brain's size, so they start fresh.")
         self.learner = None       # on an Apple Silicon Mac the learning maths runs on its GPU with MLX
-        if device == "cpu" and mlx:
+        if device == "cpu" and mlx and self.method == "ppo":
             ok, why = mlxlearn.available()
             if ok:
                 self.learner = mlxlearn.MlxLearner(self.agent)
@@ -188,7 +208,12 @@ class Trainer:
             with open(pj) as f:
                 self.progress.update(json.load(f))
 
+    def sac_path(self):
+        return os.path.join(self.brain, "sac.npz")
+
     def save(self):
+        if self.sac:
+            self.sac.save(self.sac_path())
         self.progress["hist"] = {str(k): [bool(x) for x in v] for k, v in self.hist.items()}
         tmp = os.path.join(self.brain, "state_tmp.npz")
         np.savez(tmp, **self.agent.state())
@@ -211,6 +236,14 @@ class Trainer:
         self.lock = take_lock(self.brain)
         if self.lock is None:
             raise RuntimeError("This brain is already being trained by another window or train.py.")
+        if self.method == "es":
+            size = sum(p.size for p in self.agent.actor.params)
+            n = min(ES_ENVS[self.device], max(64, ES_FLOATS // size))
+            self.local_envs = EnvSet(n - n % 2, self.seed, self.xp)
+            return
+        if self.method == "sac":
+            self.local_envs = EnvSet(SAC_SETUP[self.device]["envs"], self.seed, self.xp)
+            return
         if self.device == "gpu":
             self.local_envs = EnvSet(GPU_ENVS, self.seed, self.xp)
             return
@@ -258,13 +291,41 @@ class Trainer:
     # ---- one round: fly, learn, maybe level up
     def iterate(self):
         t0 = time.time()
-        batch, episodes = self.collect()
         p = self.progress
+        if self.method == "ppo":
+            batch, episodes = self.collect()
+            stats = self.learn_ppo(batch)
+            n = len(batch["obs"])
+        else:
+            self.local_envs.max_level = p["level"]
+            if self.es:
+                n, episodes, stats = self.es.train(self.local_envs)
+            else:
+                n, episodes, stats = self.sac.train(self.local_envs, SAC_SETUP[self.device]["steps"])
         for level, result in episodes:
             ok = result == "landed"
             self.hist[level].append(ok)
             p["episodes"] += 1
             p["landings"] += ok
+        p["timesteps"] += n
+        p["updates"] += 1
+        self.sps = n / max(time.time() - t0, 1e-6)
+        h = self.hist[p["level"]]
+        leveled = False
+        if p["level"] < TOP_LEVEL and len(h) >= PASS_WINDOW and np.mean(h) >= PASS_RATE[p["level"]]:
+            p["level"] += 1
+            leveled = True
+            self.log(f"Level up: {p['level']} {LEVEL_NAMES[p['level']]} at {p['timesteps']:,} steps")
+        if p["timesteps"] >= p["next_ckpt"]:
+            p["next_ckpt"] = p["timesteps"] + CKPT_EVERY
+            self.agent.export_policy(os.path.join(self.brain, "checkpoints",
+                                                  f"ckpt_{p['timesteps']:010d}.npz"), self.meta())
+        if p["updates"] % 5 == 0 or leveled:
+            self.save()
+        return stats
+
+    def learn_ppo(self, batch):
+        p = self.progress
         # learning rate eases from 3e-4 to 1e-4 over the first 30M steps, then stays put
         if not self.update_kw.get("target_kl"):
             self.agent.opt.lr = 3e-4 - 2e-4 * min(1.0, p["timesteps"] / 30e6)
@@ -296,22 +357,6 @@ class Trainer:
                              " so learning stays on the CPU.")
                 else:
                     self.log(f"Learning on the Apple GPU: {gpu:.2f} s a round instead of {cpu:.2f} s on the CPU.")
-        n = len(batch["obs"])
-        p["timesteps"] += n
-        p["updates"] += 1
-        self.sps = n / max(time.time() - t0, 1e-6)
-        h = self.hist[p["level"]]
-        leveled = False
-        if p["level"] < TOP_LEVEL and len(h) >= PASS_WINDOW and np.mean(h) >= PASS_RATE[p["level"]]:
-            p["level"] += 1
-            leveled = True
-            self.log(f"Level up: {p['level']} {LEVEL_NAMES[p['level']]} at {p['timesteps']:,} steps")
-        if p["timesteps"] >= p["next_ckpt"]:
-            p["next_ckpt"] = p["timesteps"] + CKPT_EVERY
-            self.agent.export_policy(os.path.join(self.brain, "checkpoints",
-                                                  f"ckpt_{p['timesteps']:010d}.npz"), self.meta())
-        if p["updates"] % 5 == 0 or leveled:
-            self.save()
         return stats
 
 def take_lock(brain_dir):
@@ -345,7 +390,36 @@ def check_brain(brain_dir):
         old = f"{brain_dir}-old-{int(time.time())}"
         os.replace(brain_dir, old)
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
+    else:
+        add_side_thrusters(brain_dir)
     return ok
+
+
+def add_side_thrusters(brain_dir):
+    """Brains from before the side thrusters have 2 outputs. Give them a third that starts switched off
+    (zero weights), so they fly exactly as before and learn to use it from there."""
+    path = os.path.join(brain_dir, "policy.npz")
+    with np.load(path) as d:
+        pol = dict(d)
+    last = int(pol["n_layers"]) - 1
+    if pol[f"w{last}"].shape[1] >= ACT_DIM:
+        return False
+    pad_cols = lambda a: np.concatenate([a, np.zeros(a.shape[:-1] + (ACT_DIM - a.shape[-1],), a.dtype)], axis=-1)
+    pol[f"w{last}"], pol[f"b{last}"] = pad_cols(pol[f"w{last}"]), pad_cols(pol[f"b{last}"])
+    state = os.path.join(brain_dir, "state.npz")
+    if os.path.exists(state):
+        with np.load(state) as d:
+            st = dict(d)
+        n_actor = 2 * (last + 1)
+        log_std = 4 * (last + 1)          # actor, critic, then log_std (see Agent.all_params)
+        for key in ("p", "m", "v"):
+            st[f"{key}{n_actor - 2}"] = pad_cols(st[f"{key}{n_actor - 2}"])
+            st[f"{key}{n_actor - 1}"] = pad_cols(st[f"{key}{n_actor - 1}"])
+            st[f"{key}{log_std}"] = pad_cols(st[f"{key}{log_std}"])
+        st[f"p{log_std}"][ACT_DIM - 1:] = -0.5          # same starting noise PPO gives a new output
+        np.savez(state, **st)
+    np.savez_compressed(path, **pol)
+    return True
 
 
 def brain_shape(brain_dir):
@@ -380,7 +454,7 @@ def resize_brain(brain_dir, hidden):
         params = [d[f"p{i}"] for i in range(4 * (len(old) + 1) + 1)]
     n = 2 * (len(old) + 1)
     rng = np.random.default_rng()
-    agent = Agent(OBS_DIM, 2, hidden)
+    agent = Agent(OBS_DIM, ACT_DIM, hidden)
     new = grow_mlp(params[:n], old, hidden, rng) + grow_mlp(params[n:2 * n], old, hidden, rng) + [params[-1]]
     for p, q in zip(agent.all_params(), new):
         p[...] = q
@@ -423,16 +497,17 @@ def stop_background(proc, cmd_q, out_q, timeout=20):
     return msgs
 
 
-def background(brain_dir, cmd_q, out_q, n_workers, device="cpu"):
+def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo"):
     """Runs in its own process while the app shows live progress."""
     msgs = []
-    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device)
+    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device, method=method)
     try:
         tr.start_workers()
     except RuntimeError as e:
         out_q.put({"type": "error", "msg": str(e)})
         return
     out_q.put({"type": "started", "workers": max(tr.n_workers, 1), "device": tr.device, "mlx": bool(tr.learner),
+               "method": tr.method,
                "meta": tr.meta(),
                "log": msgs[:]})
     msgs.clear()

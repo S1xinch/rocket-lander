@@ -29,7 +29,7 @@ from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
-from .sim import DT, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
+from .sim import ACT_DIM, DT, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
 
 WIN_W, WIN_H = 1000, 820
 PANEL_W = 330
@@ -221,7 +221,7 @@ class App:
         workers = self.cfg.get("train_workers", 0) or None
         self.train_proc = ctx.Process(target=trainer.background,
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
-                                            self.device()))
+                                            self.device(), self.cfg.get("train_method", "ppo")))
         self.train_proc.start()
         self.train_status = "Starting..."
 
@@ -256,8 +256,9 @@ class App:
                 elif msg["type"] == "started":
                     self.train_workers = msg["workers"]
                     self.train_log = (self.train_log + msg.get("log", []))[-6:]
-                    self.train_status = ("Training on the NVIDIA GPU" if msg.get("device") == "gpu"
-                                         else f"Training on {msg['workers']} CPU processes"
+                    method = trainer.METHODS.get(msg.get("method"), "PPO")
+                    self.train_status = (f"Training ({method}) on the NVIDIA GPU" if msg.get("device") == "gpu"
+                                         else f"Training ({method}) on {msg['workers']} CPU processes"
                                          + (", learning on the Mac's GPU" if msg.get("mlx") else ""))
                     self.policy.meta = msg["meta"]
                 elif msg["type"] == "error":
@@ -769,6 +770,12 @@ class App:
             pygame.draw.polygon(surf, (250, 120, 30, alpha), [base_l, base_r, tip])
             tip2 = tp(math.sin(g) * ln * 0.55, -1.05 - math.cos(g) * ln * 0.55)
             pygame.draw.polygon(surf, (255, 220, 90, alpha), [tp(-0.1, -1.05), tp(0.1, -1.05), tip2])
+        # side thruster puff, on the side opposite the push
+        if not r.done and abs(r.rcs) > 0.05:
+            side = -math.copysign(1, r.rcs)
+            ln = 0.25 + 0.6 * abs(r.rcs)
+            pygame.draw.polygon(surf, (210, 215, 225, alpha), [tp(side * 0.25, 0.62), tp(side * 0.25, 0.78),
+                                                                tp(side * (0.25 + ln), 0.7)])
         # legs
         for side in (-1, 1):
             pygame.draw.line(surf, (*BLACK, alpha), tp(side * 0.22, -0.55), tp(side * 0.6, -1.15), 3)
@@ -939,6 +946,15 @@ class App:
 
             btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "GPU" if self.device() == "gpu" else "CPU",
                                flip_device, toggle=lambda: self.device() == "gpu"))
+            y += 40
+
+            def next_method():
+                keys = list(trainer.METHODS)
+                cfg["train_method"] = keys[(keys.index(cfg.get("train_method", "ppo")) + 1) % len(keys)]
+                settings.save(cfg)
+
+            btns.append(Button((x0 + bw - 110, y, 110, 30), lambda: trainer.METHODS.get(cfg.get("train_method"), "PPO"),
+                               next_method))
             y += 80
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:
@@ -1009,7 +1025,7 @@ class App:
                      f"Connections and biases: {n_params:,}",
                      f"Trained for {m.get('timesteps', 0):,} steps" if m else "Not trained yet",
                      "",
-                     f"Left: the {sizes[0]} numbers it senses. Right: throttle and engine angle.",
+                     f"Left: the {sizes[0]} numbers it senses. Right: throttle, engine angle and side thrusters.",
                      "",
                      "Dots light up live as one rocket flies: orange positive, blue negative. Lines are the "
                      f"{EDGES_PER_LAYER} strongest connections per layer. Hover a dot to see what it is.",
@@ -1023,9 +1039,9 @@ class App:
                     yy += 20
             n, w = self.plan()
             new = self.planned_hidden()
-            work = lambda h: sum(a * b for a, b in zip((sizes[0],) + h, h + (2,)))
+            work = lambda h: sum(a * b for a, b in zip((sizes[0],) + h, h + (ACT_DIM,)))
             self.text("Brain builder", (x0, WIN_H - 270), self.f_med)
-            self.text(f"Size: {sum(a * b + b for a, b in zip((sizes[0],) + new, new + (2,))):,} weights, about "
+            self.text(f"Size: {sum(a * b + b for a, b in zip((sizes[0],) + new, new + (ACT_DIM,))):,} weights, about "
                       f"{work(new) / work(DEFAULT_HIDDEN):.1f}x the work", (x0, WIN_H - 240), color=MUTED)
             self.text(f"Hidden layers: {n}", (x0, WIN_H - 204))
             self.text(f"Neurons per layer: {w}", (x0, WIN_H - 166))
@@ -1076,7 +1092,7 @@ class App:
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
-                          "Training CPU processes", "Train on"]:
+                          "Training CPU processes", "Train on", "Learning method"]:
                 self.text(label, (x0, yy))
                 yy += 40
             self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
@@ -1085,12 +1101,12 @@ class App:
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
             for i, chunk in enumerate(self.wrap(gpu_line + " Changes apply next time training starts.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 406 + i * 18), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 446 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 560 + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 600 + i * 20), color=MUTED)
             for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
                 self.text(chunk, (x0, WIN_H - 64 + i * 18), color=MUTED)
         for b in self.buttons:

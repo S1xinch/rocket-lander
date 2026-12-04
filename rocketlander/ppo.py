@@ -42,7 +42,8 @@ class MLP:
             acts.append(x)
         return x, acts
 
-    def backward(self, acts, grad_out):
+    def backward(self, acts, grad_out, input_grad=False):
+        """Gradients for every weight; with input_grad, also (grads, gradient for the input)."""
         grads = [None] * len(self.params)
         n = len(self.params) // 2
         g = grad_out
@@ -51,6 +52,8 @@ class MLP:
             grads[2 * i + 1] = g.sum(axis=0)
             if i > 0:
                 g = (g @ self.params[2 * i].T) * (1 - acts[i] ** 2)
+        if input_grad:
+            return grads, g @ self.params[0].T
         return grads
 
 

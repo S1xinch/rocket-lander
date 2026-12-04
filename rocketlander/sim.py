@@ -19,6 +19,10 @@ SUBSTEPS = 2
 MAX_STEPS = 500
 ANG_DAMP = 0.6
 MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
+RCS_ACCEL = 1.5            # m/s^2 sideways from the side thrusters at full push
+RCS_SPIN = 2.0             # rad/s^2 they add, since they sit up by the nose
+RCS_FUEL = 0.25            # fuel they burn at full push, compared to the main engine at full throttle
+ACT_DIM = 3                # throttle, engine angle, side thrusters
 
 LEG_TIPS = np.array([[-0.6, -1.15], [0.6, -1.15]])
 BODY_PTS = np.array([[0.0, 1.0], [-0.25, 0.5], [0.25, 0.5], [-0.25, -0.9], [0.25, -0.9],
@@ -233,7 +237,7 @@ class Rocket:
         self.x, self.y = lv.spawn
         self.vx, self.vy = lv.spawn_v
         self.a, self.w = lv.spawn_angle, 0.0
-        self.throttle, self.gimbal = 0.0, 0.0
+        self.throttle, self.gimbal, self.rcs = 0.0, 0.0, 0.0
         self.steps = 0
         self.done = False
         self.result = None     # "landed", "crashed", "timeout"
@@ -262,17 +266,22 @@ class Rocket:
             return 0.0
         thr = float(np.clip((action[0] + 1) / 2, 0, 1))
         gim = float(np.clip(action[1], -1, 1)) * MAX_GIMBAL
+        rcs = float(np.clip(action[2], -1, 1)) if len(action) > 2 else 0.0   # brains from before 0.9 have no side thrusters
         lv = self.level
         if lv.fuel:
-            thr = min(thr, max(lv.fuel - self.fuel_used, 0.0) / DT)
-        self.throttle, self.gimbal = thr, gim
+            left = max(lv.fuel - self.fuel_used, 0.0)
+            thr = min(thr, left / DT)
+            rcs = rcs if left - thr * DT > 0 else 0.0
+        self.throttle, self.gimbal, self.rcs = thr, gim, rcs
         wind = float(wind_at(lv, self.steps * DT)[0])
         h = DT / SUBSTEPS
         for _ in range(SUBSTEPS):
             T = thr * MAX_THRUST
-            ax = -T * math.sin(self.a + gim) + wind
-            ay = T * math.cos(self.a + gim) - lv.gravity
-            alpha = -thr * math.sin(gim) / math.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - ANG_DAMP * self.w
+            S = rcs * RCS_ACCEL    # pushes along the rocket's own sideways axis
+            ax = -T * math.sin(self.a + gim) + S * math.cos(self.a) + wind
+            ay = T * math.cos(self.a + gim) + S * math.sin(self.a) - lv.gravity
+            alpha = (-thr * math.sin(gim) / math.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - rcs * RCS_SPIN
+                     - ANG_DAMP * self.w)
             self.vx += ax * h
             self.vy += ay * h
             self.w += alpha * h
@@ -280,7 +289,7 @@ class Rocket:
             self.y += self.vy * h
             self.a += self.w * h
         self.a = (self.a + math.pi) % (2 * math.pi) - math.pi
-        self.fuel_used += thr * DT
+        self.fuel_used += (thr + RCS_FUEL * abs(rcs)) * DT
         # moving pad
         if lv.pad_vx:
             lv.pad_x += lv.pad_vx * DT
@@ -298,7 +307,7 @@ class Rocket:
             self.solids[-1] = self.pad[0]
             self.all_rects[-1] = self.pad[0]
         self.steps += 1
-        reward = -0.05 * thr - 0.03
+        reward = -0.05 * thr - 0.02 * abs(rcs) - 0.03
         self._check_contacts()
         if self.done:
             if self.result == "landed":

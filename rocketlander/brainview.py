@@ -15,7 +15,7 @@ INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "
                + [f"Distance sensor {int(i * 360 / N_RAYS)}°" for i in range(N_RAYS)]
                + [f"Block {k + 1}: {f}" for k in range(K_OBS)
                   for f in ("distance across", "distance up/down", "width", "height")])
-OUTPUT_NAMES = ["Throttle", "Engine angle"]
+OUTPUT_NAMES = ["Throttle", "Engine angle", "Side thrusters"]
 EDGES_PER_LAYER = 260
 GRAPH_H = 200             # height of the graph strip under the diagram
 DEGREE = 5                # polynomial degree; 5 matched every one-input curve we tried to within 0.02
@@ -34,7 +34,9 @@ def mix(c, t, base=BG):
 
 
 def rocket_label(k, v):
-    return f"Throttle {int((v + 1) * 50)}%" if k == 0 else f"Engine {v * 100:+.0f}%"
+    if k == 0:
+        return f"Throttle {int((v + 1) * 50)}%"
+    return f"Engine {v * 100:+.0f}%" if k == 1 else f"Side {v * 100:+.0f}%"
 
 
 def sweep(layers, obs, k, m, lo, hi, last="clip", n=120):

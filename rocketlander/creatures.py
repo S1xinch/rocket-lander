@@ -219,6 +219,16 @@ def layer_sizes(body, hidden=HIDDEN):
     return [n_in, *hidden, len(body.muscles)]
 
 
+def input_names(body):
+    """What each brain input means, in the order World.observe() builds them."""
+    js = range(1, len(body.joints) + 1)
+    return ([f"Joint {i} {d}" for i in js for d in ("across", "height")]          # measured from the middle
+            + [f"Joint {i} speed {d}" for i in js for d in ("across", "up")]
+            + [f"Joint {i} on ground" for i in js]
+            + [f"Muscle {i} stretch" for i in range(1, len(body.muscles) + 1)]
+            + ["Clock (sin)", "Clock (cos)", "Height above ground", "Speed across", "Speed up/down"])
+
+
 def n_genes(sizes):
     return sum(a * b + b for a, b in zip(sizes[:-1], sizes[1:]))
 

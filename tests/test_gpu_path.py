@@ -147,3 +147,21 @@ def test_evolver_uses_fake_gpu(fake_gpu):
     from rocketlander.evolver import _pick_xp
     xp, device, note = _pick_xp("gpu")
     assert xp is fake_gpu and device == "gpu" and note == ""
+
+
+@pytest.mark.parametrize("method", ["es", "sac"])
+def test_es_and_sac_on_fake_gpu_never_mix_cpu_arrays(fake_gpu, tmp_path, monkeypatch, method):
+    import rocketlander.sac as sac
+    import rocketlander.trainer as trainer
+    monkeypatch.setattr(trainer, "ES_ENVS", {"cpu": 16, "gpu": 16})
+    monkeypatch.setattr(trainer, "SAC_SETUP", {d: dict(envs=16, steps=8, updates=2, batch=32, memory=500)
+                                              for d in ("cpu", "gpu")})
+    monkeypatch.setattr(sac, "WARMUP", 100)
+    tr = trainer.Trainer(str(tmp_path), seed=3, device="gpu", method=method, log=lambda m: None)
+    tr.start_workers()
+    tr.progress["level"] = 8
+    for _ in range(3 if method == "es" else 12):
+        tr.iterate()
+    assert isinstance(tr.agent.actor.params[0], GPUArray)
+    tr.save()
+    assert (tmp_path / "policy.npz").exists() and tr.progress["episodes"] > 0

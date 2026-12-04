@@ -15,7 +15,7 @@ INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "
                + [f"Distance sensor {int(i * 360 / N_RAYS)}°" for i in range(N_RAYS)]
                + [f"Block {k + 1}: {f}" for k in range(K_OBS)
                   for f in ("distance across", "distance up/down", "width", "height")])
-OUTPUT_NAMES = ["Throttle", "Engine angle"]
+OUTPUT_NAMES = ["Throttle", "Engine angle", "Side thrusters"]
 EDGES_PER_LAYER = 260
 GRAPH_H = 200             # height of the graph strip under the diagram
 DEGREE = 5                # polynomial degree; 5 matched every one-input curve we tried to within 0.02

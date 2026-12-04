@@ -40,10 +40,10 @@ def run(log=lambda m: print(m, flush=True)):
         gpu_obs = to_host(sim.observe())
         cpu_obs = np.stack([r.observe() for r in singles])
         worst_obs = max(worst_obs, float(np.abs(gpu_obs - cpu_obs)[~done].max(initial=0)))
-        acts = rng.uniform(-1, 1, (len(levels), 2))
+        acts = rng.uniform(-1, 1, (len(levels), 3))
         acts[:, 0] = np.clip(acts[:, 0] + 0.6, -1, 1)
-        acts[n_random] = [2 * G / MAX_THRUST - 1, 0.0]
-        acts[n_random + 1] = [-1.0, 0.0]
+        acts[n_random] = [2 * G / MAX_THRUST - 1, 0.0, 0.0]
+        acts[n_random + 1] = [-1.0, 0.0, 0.0]
         rew, res = sim.step(xp.asarray(acts))
         rew, res = to_host(rew), to_host(res)
         for i, r in enumerate(singles):

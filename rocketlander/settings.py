@@ -14,6 +14,7 @@ DEFAULTS = {
     "train_workers": 0,          # 0 = automatic (CPU cores minus one)
     "train_device": "auto",      # "auto" (GPU if usable), "cpu" or "gpu"
     "train_method": "ppo",       # "ppo", "es" (evolution strategies) or "sac"
+    "fullscreen": False,         # F11 switches
 }
 
 

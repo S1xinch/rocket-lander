@@ -67,21 +67,22 @@ class SAC:
         os.replace(tmp, path)
 
     def load(self, path):
-        """Pick up the critics from last time. Returns False (and keeps fresh ones) if they don't fit this brain."""
+        """Pick up the critics from last time. Returns "" if it worked, else why not (and keeps fresh ones)."""
         xp = self.xp
         try:
             with np.load(path) as d:
                 nets = self.q + self.q_slow
                 pairs = [(p, d[f"q{k}_{i}"]) for k, q in enumerate(nets) for i, p in enumerate(q.params)]
-                if any(p.shape != v.shape for p, v in pairs):
-                    return False
+                bad = [(p.shape, v.shape) for p, v in pairs if p.shape != v.shape]
+                if bad:
+                    return f"they were {bad[0][1]} where this brain needs {bad[0][0]}"
                 for p, v in pairs:
                     p[...] = xp.asarray(v)
                 self.log_std[...] = xp.asarray(d["log_std"])
                 self.log_alpha[...] = xp.asarray(d["log_alpha"])
-            return True
-        except (OSError, KeyError, ValueError):
-            return False
+            return ""
+        except Exception as e:      # a damaged file just means fresh critics
+            return f"{type(e).__name__}: {e}"
 
     # ---------------------------------------------------------------- flying
     def randn(self, shape):

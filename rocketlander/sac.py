@@ -1,0 +1,184 @@
+"""SAC (Soft Actor-Critic) for the rocket's brain, in plain numpy (or CuPy on an NVIDIA GPU).
+
+PPO learns from each flight once and throws it away. SAC keeps the last few hundred thousand
+steps in a replay memory and keeps learning from them, so it needs far fewer flights to learn the
+same thing. Two critics guess how good an action is in a situation (the lower guess is trusted, so
+they don't fool themselves), and the brain is pushed towards actions they rate highly while
+keeping some randomness, whose amount tunes itself.
+
+It trains the same actor network PPO and ES do. Its own noise level, critics and temperature are
+kept in sac.npz next to the brain.
+
+shortcut: actions are clipped to [-1, 1] rather than squashed with tanh, so the actor keeps PPO's
+format and saved brains fly the same in the app. A small penalty keeps its outputs inside the range.
+"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+from .batch import NONE, RESULT_NAMES, TIMEOUT
+from .backend import to_host
+from .ppo import MLP, Adam
+from .sim import ACT_DIM, OBS_DIM
+
+GAMMA = 0.995       # same horizon as PPO: at 0.99 hovering until time runs out looked better than trying to land
+TAU = 0.005           # how fast the slow copies of the critics follow the real ones
+LR = 3e-4
+LR_ALPHA = 1e-3       # the temperature has to travel a long way, so it gets a faster rate
+BOUND = 1.0           # penalty for actor outputs outside [-1, 1], where clipping hides them from the critics
+WARMUP = 10_000       # steps in memory before learning starts
+TARGET_ENTROPY = -float(ACT_DIM)
+
+
+class SAC:
+    def __init__(self, agent, rng, memory, batch, updates, seed=0):
+        xp = self.xp = agent.xp
+        self.agent, self.rng = agent, rng
+        self.actor = agent.actor
+        self.batch, self.updates = batch, updates
+        init = np.random.default_rng(seed + 7)
+        sizes = [OBS_DIM + ACT_DIM, *agent.hidden, 1]
+        self.q = [MLP(sizes, init, out_scale=1.0, xp=xp) for _ in range(2)]
+        self.q_slow = [MLP(sizes, init, out_scale=1.0, xp=xp) for _ in range(2)]
+        for q, s in zip(self.q, self.q_slow):
+            for a, b in zip(s.params, q.params):
+                a[...] = b
+        self.log_std = xp.full(ACT_DIM, -1.0, dtype=np.float32)
+        self.log_alpha = xp.full(1, np.log(0.05), dtype=np.float32)   # rewards per step are small next to landing
+        self.opt_actor = Adam(self.actor.params + [self.log_std], LR)
+        self.opt_q = Adam(self.q[0].params + self.q[1].params, LR)
+        self.opt_alpha = Adam([self.log_alpha], LR_ALPHA)
+        f = lambda *shape: xp.zeros((memory,) + shape, dtype=np.float32)
+        self.mem = {"obs": f(OBS_DIM), "act": f(ACT_DIM), "rew": f(), "next": f(OBS_DIM), "done": f()}
+        self.size = self.ptr = 0
+        self.obs = None
+
+    # ---------------------------------------------------------------- saving
+    def state(self):
+        d = {f"q{k}_{i}": to_host(p) for k, q in enumerate(self.q + self.q_slow) for i, p in enumerate(q.params)}
+        d["log_std"], d["log_alpha"] = to_host(self.log_std), to_host(self.log_alpha)
+        return d
+
+    def save(self, path):
+        tmp = path + ".tmp.npz"
+        np.savez(tmp, **self.state())
+        os.replace(tmp, path)
+
+    def load(self, path):
+        """Pick up the critics from last time. Returns False (and keeps fresh ones) if they don't fit this brain."""
+        xp = self.xp
+        try:
+            with np.load(path) as d:
+                nets = self.q + self.q_slow
+                pairs = [(p, d[f"q{k}_{i}"]) for k, q in enumerate(nets) for i, p in enumerate(q.params)]
+                if any(p.shape != v.shape for p, v in pairs):
+                    return False
+                for p, v in pairs:
+                    p[...] = xp.asarray(v)
+                self.log_std[...] = xp.asarray(d["log_std"])
+                self.log_alpha[...] = xp.asarray(d["log_alpha"])
+            return True
+        except (OSError, KeyError, ValueError):
+            return False
+
+    # ---------------------------------------------------------------- flying
+    def randn(self, shape):
+        if self.xp is np:
+            return self.rng.standard_normal(shape, dtype=np.float32)
+        return self.xp.random.standard_normal(shape, dtype=np.float32)
+
+    def remember(self, obs, act, rew, nxt, done):
+        xp, n, cap = self.xp, len(obs), len(self.mem["rew"])
+        i = xp.asarray((self.ptr + np.arange(n)) % cap)
+        for k, v in (("obs", obs), ("act", act), ("rew", rew), ("next", nxt), ("done", done)):
+            self.mem[k][i] = v.astype(np.float32)
+        self.ptr = (self.ptr + n) % cap
+        self.size = min(self.size + n, cap)
+
+    def fly(self, envs, n_steps):
+        xp, sim = self.xp, envs.sim
+        episodes = []
+        if self.obs is None:
+            self.obs = sim.observe()
+        obs = self.obs
+        std = xp.exp(self.log_std)
+        for _ in range(n_steps):
+            mu, _ = self.actor.forward(obs)
+            act = xp.clip(mu + std * self.randn(mu.shape), -1, 1)
+            rew, res = sim.step(act)
+            nxt = sim.observe()
+            # crashing and landing are endings; running out of time isn't, so it still counts what comes next
+            done = ((res != NONE) & (res != TIMEOUT)).astype(np.float32)
+            self.remember(obs, act, rew, nxt, done)
+            ended = to_host(xp.nonzero(res)[0])
+            if len(ended):
+                res_h = to_host(res)
+                episodes += [(envs.levels[i], RESULT_NAMES[int(res_h[i])]) for i in ended]
+                envs.reset_many(ended)
+                nxt = sim.observe()
+            obs = nxt
+        self.obs = obs
+        return n_steps * sim.n, episodes
+
+    # ---------------------------------------------------------------- learning
+    def q_both(self, nets, obs, act):
+        x = self.xp.concatenate([obs, act], axis=1)
+        return [q.forward(x) for q in nets]
+
+    def learn(self):
+        xp, B = self.xp, self.batch
+        i = xp.asarray(self.rng.integers(0, self.size, B))
+        obs, act, rew, nxt, done = (self.mem[k][i] for k in ("obs", "act", "rew", "next", "done"))
+        alpha = float(xp.exp(self.log_alpha)[0])
+        std = xp.exp(self.log_std)
+        entropy = float(self.log_std.sum()) + 0.5 * ACT_DIM * float(np.log(2 * np.pi * np.e))
+
+        # critics: aim at reward + what comes next (lower slow-critic guess, plus the randomness bonus)
+        mu_n, _ = self.actor.forward(nxt)
+        a_n = xp.clip(mu_n + std * self.randn(mu_n.shape), -1, 1)
+        (q1n, _), (q2n, _) = self.q_both(self.q_slow, nxt, a_n)
+        target = rew + GAMMA * (1 - done) * (xp.minimum(q1n, q2n)[:, 0] + alpha * entropy)
+        grads, q_loss = [], 0.0
+        for (q, acts), net in zip(self.q_both(self.q, obs, act), self.q):
+            err = q[:, 0] - target
+            q_loss += float((err ** 2).mean())
+            grads += net.backward(acts, (err / B)[:, None])
+        self.opt_q.step(self.q[0].params + self.q[1].params, grads)
+
+        # actor: towards actions the critics rate highly, staying inside the limits
+        mu, a_acts = self.actor.forward(obs)
+        noise = self.randn(mu.shape)
+        a = mu + std * noise
+        inside = (xp.abs(a) < 1).astype(np.float32)
+        x = xp.concatenate([obs, xp.clip(a, -1, 1)], axis=1)
+        (q1, acts1), (q2, acts2) = self.q[0].forward(x), self.q[1].forward(x)
+        first = (q1 <= q2).astype(np.float32)
+        ones = xp.ones_like(q1) / B
+        _, g1 = self.q[0].backward(acts1, ones * first, input_grad=True)
+        _, g2 = self.q[1].backward(acts2, ones * (1 - first), input_grad=True)
+        d_a = -(g1 + g2)[:, OBS_DIM:] * inside
+        out = xp.maximum(xp.abs(mu) - 1, 0)
+        d_mu = d_a + 2 * BOUND * out * xp.sign(mu) / B
+        d_log_std = (d_a * noise * std).sum(0) - alpha
+        self.opt_actor.step(self.actor.params + [self.log_std], self.actor.backward(a_acts, d_mu) + [d_log_std])
+        xp.clip(self.log_std, -5.0, 0.5, out=self.log_std)
+
+        # temperature: more randomness if it's below the target, less if above
+        self.opt_alpha.step([self.log_alpha], [xp.full(1, alpha * (entropy - TARGET_ENTROPY), dtype=np.float32)])
+
+        for q, s in zip(self.q, self.q_slow):
+            for p_s, p in zip(s.params, q.params):
+                p_s *= 1 - TAU
+                p_s += TAU * p
+        return {"q_loss": q_loss / 2, "q": float(xp.minimum(q1, q2).mean()), "alpha": alpha, "entropy": entropy}
+
+    def train(self, envs, n_steps):
+        """Fly every rocket n_steps, then learn. Returns (steps flown, [(level, result)], stats)."""
+        steps, episodes = self.fly(envs, n_steps)
+        stats = {}
+        if self.size >= WARMUP:
+            for _ in range(self.updates):
+                stats = self.learn()
+        return steps, episodes, stats

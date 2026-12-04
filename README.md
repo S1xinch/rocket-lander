@@ -34,13 +34,13 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 - **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 11 levels. The bottom corner shows the gravity, the wind and the fuel left when a level has them.
 - **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
 - **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. You can also make the wind swing from side to side, switch gravity between Moon, Mars, Earth and a heavy world, set a fuel limit and turn the pad into a bobbing sea barge. Changes apply while the rocket is mid-flight.
-- **Brain**: a live map of the rocket's neural network. The 52 sensor inputs are on the left, the hidden layers in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
+- **Brain**: a live map of the rocket's neural network. The 52 sensor inputs are on the left, the hidden layers in the middle, and throttle, engine angle and side thrusters on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
 
   Under the map is a graph of one output against one input, with every other input held where it is right now. The grey line is the real brain; the orange line is a degree 5 polynomial fitted to it, and its formula is written above. Click an input dot or an output dot to graph a different pair. A polynomial of the whole brain at once would need hundreds of terms, so the graph sticks to one input at a time, where it matches almost exactly.
 
   The **Brain builder** at the bottom picks the number of hidden layers (1 to 4) and neurons per layer (32 to 512); the standard brain is 2 x 128. Growing keeps what it has learned: wider layers get new neurons that start out switched off, and a new layer goes in just before the output and starts out passing signals straight through, so the rocket flies almost exactly as before and learns from there. Fewer layers or fewer neurons need a fresh brain, and it asks you to click twice first. Old Training Replay snapshots keep working whatever size they were.
 - **Creatures**: build a creature and evolve it (see below).
-- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
+- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays, the number of training processes and the learning method (PPO, Evolution or SAC, see below).
 
 ## Creatures
 
@@ -71,7 +71,9 @@ Every step it gets 52 numbers:
 - 16 distance sensors in a circle
 - the position and size of the 4 closest blocks
 
-It controls two things: how hard the engine pushes and which way the engine points.
+It controls three things: how hard the engine pushes, which way the engine points, and the side thrusters up by the nose (RCS). The side thrusters push the rocket sideways a little and turn its nose, even with the main engine off, so it can straighten up or nudge across while falling. They burn fuel too, a quarter as fast as the main engine at full throttle.
+
+Brains trained before the side thrusters existed keep working: they get a third output that starts switched off, so they fly exactly as before and learn to use the thrusters from there.
 
 It gets rewarded for getting closer to the pad along the route, for slowing down and staying upright near the pad, and a big bonus for touching down with both legs on the pad. The bonus grows the softer, more level and less drifting the touchdown is. Crashing costs a lot, hovering around until time runs out costs the same, and fuel costs a little. On levels with a fuel limit the engine stops when the tank is empty, and fuel left over at touchdown earns a bonus.
 
@@ -80,6 +82,16 @@ Measuring "closer" along the route instead of in a straight line matters a lot. 
 Once it can land (level 2), training also teaches smooth flying with a technique called CAPS: small penalties when the controls jump from one moment to the next, or when two nearly identical situations get very different controls. It eases in so it doesn't get in the way of learning to land in the first place.
 
 Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. Level layouts come from a pool that keeps refreshing, so the slow part (working out each layout's route map) gets reused across many attempts with different start positions. Training uses one process per CPU core (minus one), and the processes fly the next batch while the brain learns from the last one. That way the exe doesn't need PyTorch and stays around 37 MB.
+
+### Learning methods
+
+**Settings > Learning method** (or `train.py --method`) picks how the brain learns. All three train the same brain, so you can switch on one brain and it carries on from what it knows. The change applies the next time training starts.
+
+- **PPO** (the default): flies a batch, learns from it once, throws it away. Steady and well tested here.
+- **Evolution** (evolution strategies): every rocket flies a whole attempt with its own slightly nudged copy of the brain. Rockets go in pairs on the same layout, nudged in opposite directions, and the brain moves towards whichever nudges scored better. There's no critic and no backprop, just flying, so it gets better the more rockets it can fly at once: 4,096 per round on an NVIDIA GPU, 256 on the CPU. It needs a lot more flying than PPO (in a short CPU test with 256 rockets it started landing on level 1 after about a million steps, against PPO's 490,000), but each round is cheap, and on a GPU it flies 16 times as many rockets per round.
+- **SAC** (Soft Actor-Critic): keeps the last few hundred thousand steps in a replay memory and keeps learning from them instead of throwing them away, so it needs far fewer flights. Two critics rate actions and the lower rating is trusted, and the amount of random exploring tunes itself. On an NVIDIA GPU it flies 2,048 rockets at once with a million-step memory. In a short test on the CPU it started landing on level 1 after about 270,000 steps, where PPO took about 490,000, though each step costs more because it learns so much from it. Its critics are saved in `sac.npz` in the brain folder.
+
+Evolution and SAC run in one process (on the GPU when there is one), and the Mac's GPU learning only applies to PPO.
 
 | Level | What changes |
 |---|---|
@@ -125,6 +137,7 @@ python main.py
 python train.py                 # Ctrl+C to stop, progress is saved
 python train.py --workers 6     # how many processes fly rockets
 python train.py --reset         # start over from nothing
+python train.py --method es     # learning method: ppo, es (evolution strategies) or sac
 ```
 
 ## Putting out a new version
@@ -150,6 +163,8 @@ rocketlander/evolver.py  runs evolution in the background and saves it
 rocketlander/creatureview.py the Creatures tab (editor and evolution view)
 rocketlander/updater.py  release check, patch updates and swapping in the new version
 rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
+rocketlander/es.py       evolution strategies (mirrored nudges, rank-based scores)
+rocketlander/sac.py      SAC (replay memory, twin critics, self-tuning exploring)
 rocketlander/trainer.py  worker processes, curriculum, saving
 rocketlander/policy.py   runs a saved brain
 rocketlander/backend.py  CPU (numpy) or NVIDIA GPU (CuPy)

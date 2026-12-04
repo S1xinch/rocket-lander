@@ -58,7 +58,7 @@ def test_growing_the_brain_keeps_what_it_does(tmp_path):
     np.testing.assert_allclose(NumpyPolicy(str(tmp_path / "policy.npz")).act(obs), before, atol=1e-5)
     assert trainer.resize_brain(str(tmp_path), (192, 192, 192)) == "grown"  # deeper: nearly exact
     after = NumpyPolicy(str(tmp_path / "policy.npz"))
-    assert [w.shape[1] for w, _ in after.weights] == [192, 192, 192, 2]
+    assert [w.shape[1] for w, _ in after.weights] == [192, 192, 192, 3]
     assert np.abs(after.act(obs) - before).max() < 0.05
     tr2 = trainer.Trainer(str(tmp_path), n_workers=1, log=lambda *_: None)   # loads and trains at the new size
     assert tr2.agent.hidden == (192, 192, 192)

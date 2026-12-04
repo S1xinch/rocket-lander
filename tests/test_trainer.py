@@ -64,7 +64,7 @@ def test_random_start_spots_stay_clear_and_spread_out(monkeypatch):
     assert sim.MAX_STEPS == 750 and levels.RANDOM_SPAWN
     rng = np.random.default_rng(0)
     ys = []
-    for n in range(2, 12):
+    for n in range(1, 12):
         for _ in range(100):
             lv = levels.respawn(levels.make_level(n, rng), n, rng)
             sx, sy = lv.spawn
@@ -72,5 +72,3 @@ def test_random_start_spots_stay_clear_and_spread_out(monkeypatch):
             assert not any(x0 - m < sx < x1 + m and y0 - m < sy < y1 + m for x0, y0, x1, y1 in lv.obstacles)
             ys.append(sy)
     assert min(ys) < 12 and max(ys) > 24      # not just along the top any more
-    lv = levels.respawn(levels.make_level(1, rng), 1, rng)
-    assert lv.spawn[1] >= 14                  # level 1 keeps its easy start

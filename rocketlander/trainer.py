@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from .levels import LEVEL_NAMES, make_level, respawn
+from .levels import LEVEL_NAMES, make_level, respawn, set_random_spawn
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
@@ -129,9 +129,16 @@ class EnvSet:
                 "has_next": flat(1.0 - done_buf)}, episodes
 
 
-def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, max_steps=None):
-    if max_steps:
-        sim.set_max_steps(max_steps)
+def apply_options(options):
+    """Settings that change the flights themselves; every training process applies them for itself."""
+    options = options or {}
+    if options.get("max_steps"):
+        sim.set_max_steps(options["max_steps"])
+    set_random_spawn(options.get("random_spawn", False))
+
+
+def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
+    apply_options(options)
     envs = EnvSet(n_envs, seed)
     agent = Agent(OBS_DIM, ACT_DIM, hidden, seed=seed)
     while True:
@@ -148,10 +155,10 @@ def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, max_steps=None):
 # ---------------------------------------------------------------- learner
 class Trainer:
     def __init__(self, brain_dir, n_workers=None, envs_per_worker=None, seed=None, log=print, device="cpu",
-                 mlx=True, method="ppo", max_steps=None):
+                 mlx=True, method="ppo", options=None):
         self.brain = brain_dir
-        if max_steps:
-            sim.set_max_steps(max_steps)
+        self.options = options
+        apply_options(options)
         os.makedirs(os.path.join(brain_dir, "checkpoints"), exist_ok=True)
         self.log = log
         if device == "gpu" and not gpu_status()[0]:
@@ -265,7 +272,7 @@ class Trainer:
         for i in range(self.n_workers):
             a, b = ctx.Pipe()
             p = ctx.Process(target=_worker, args=(b, self.envs_per_worker, self.seed * 100 + i, self.agent.hidden,
-                                                    sim.MAX_STEPS),
+                                                    self.options),
                             daemon=True)
             p.start()
             self.workers.append((p, a))
@@ -509,10 +516,10 @@ def stop_background(proc, cmd_q, out_q, timeout=20):
     return msgs
 
 
-def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", max_steps=None):
+def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", options=None):
     """Runs in its own process while the app shows live progress."""
     msgs = []
-    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device, method=method, max_steps=max_steps)
+    tr = Trainer(brain_dir, n_workers=n_workers, log=msgs.append, device=device, method=method, options=options)
     try:
         tr.start_workers()
     except RuntimeError as e:

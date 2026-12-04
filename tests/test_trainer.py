@@ -2,6 +2,7 @@ import os
 
 import numpy as np
 
+from rocketlander import trainer
 from rocketlander.trainer import Trainer, check_brain, take_lock
 
 
@@ -53,3 +54,23 @@ def test_pooled_layouts_give_each_rocket_the_right_route_map():
         np.testing.assert_array_equal(sim.dist[i], fresh.dist)
         sx, sy = lv.spawn
         assert not any(x0 < sx < x1 and y0 < sy < y1 for x0, y0, x1, y1 in lv.obstacles)
+
+
+def test_random_start_spots_stay_clear_and_spread_out(monkeypatch):
+    from rocketlander import levels, sim
+    monkeypatch.setattr(levels, "RANDOM_SPAWN", False)
+    monkeypatch.setattr(sim, "MAX_STEPS", sim.MAX_STEPS)
+    trainer.apply_options({"max_steps": 750, "random_spawn": True})
+    assert sim.MAX_STEPS == 750 and levels.RANDOM_SPAWN
+    rng = np.random.default_rng(0)
+    ys = []
+    for n in range(2, 12):
+        for _ in range(100):
+            lv = levels.respawn(levels.make_level(n, rng), n, rng)
+            sx, sy = lv.spawn
+            m = levels.SPAWN_CLEAR
+            assert not any(x0 - m < sx < x1 + m and y0 - m < sy < y1 + m for x0, y0, x1, y1 in lv.obstacles)
+            ys.append(sy)
+    assert min(ys) < 12 and max(ys) > 24      # not just along the top any more
+    lv = levels.respawn(levels.make_level(1, rng), 1, rng)
+    assert lv.spawn[1] >= 14                  # level 1 keeps its easy start

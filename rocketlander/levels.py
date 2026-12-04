@@ -88,8 +88,30 @@ def _gap(rng, lv):
     return gy
 
 
+RANDOM_SPAWN = False      # Settings option: start anywhere clear on the map, not just along the top
+SPAWN_CLEAR = 2.5         # metres kept between a random start and any block
+
+
+def set_random_spawn(on):
+    global RANDOM_SPAWN
+    RANDOM_SPAWN = bool(on)
+
+
+def _clear(lv, sx, sy):
+    """A random start is well away from every block and not hanging just above the pad."""
+    m = SPAWN_CLEAR
+    if any(x0 - m < sx < x1 + m and y0 - m < sy < y1 + m for x0, y0, x1, y1 in lv.obstacles):
+        return False
+    return not (abs(sx - lv.pad_x) < lv.pad_w / 2 + 2.0 and sy < lv.pad_top + 6.0)
+
+
 def respawn(lv: Level, n: int, rng: np.random.Generator):
     """New start position and speed on an existing layout, clear of its blocks."""
+    if RANDOM_SPAWN and n > 1:        # level 1 stays the easy first lesson
+        for _ in range(50):
+            _spawn(rng, lv, y_range=(6.0, 27.0))
+            if _clear(lv, *lv.spawn):
+                return lv
     for _ in range(20):
         if n == 1:
             _spawn(rng, lv, (lv.pad_x - 3, lv.pad_x + 3), (14.0, 20.0))

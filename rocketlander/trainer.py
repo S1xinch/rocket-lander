@@ -132,6 +132,7 @@ class EnvSet:
 def apply_options(options):
     """Settings that change the flights themselves; every training process applies them for itself."""
     options = options or {}
+    sim.set_map_size(options.get("map_size", 1.0))
     if options.get("max_steps"):
         sim.set_max_steps(options["max_steps"])
     set_random_spawn(options.get("random_spawn", False))

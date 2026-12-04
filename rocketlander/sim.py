@@ -10,7 +10,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-W, H = 20.0, 30.0
+W, H = 20.0, 30.0          # world size at map size 1; Settings can make it bigger with set_map_size
+MAP = 1.0                  # map size: how many times wider and taller than 20 x 30 m
+MAP_SIZES = (1.0, 1.5, 2.0, 3.0)
 G = 9.8
 MAX_THRUST = 18.0          # m/s^2 at full throttle
 MAX_GIMBAL = 0.15          # radians
@@ -25,6 +27,21 @@ def set_max_steps(n):
     """Change the flight time limit for this process (each training process sets its own)."""
     global MAX_STEPS
     MAX_STEPS = int(n)
+
+
+def set_map_size(m):
+    """Make the world m times wider and taller (each process sets its own, before building any levels)."""
+    global MAP, W, H, BOUNDS
+    MAP = float(m)
+    W, H = 20.0 * MAP, 30.0 * MAP
+    BOUNDS = _bounds()
+
+
+def flight_steps():
+    """Flight time limit in steps: the Settings limit, stretched to match how far there is to fly."""
+    return int(MAX_STEPS * MAP)
+
+
 MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
 RCS_ACCEL = 1.5            # m/s^2 sideways from the side thrusters at full push
 RCS_SPIN = 2.0             # rad/s^2 they add, since they sit up by the nose
@@ -75,8 +92,12 @@ def softness(vy, vx_rel, angle):
 
 OBS_DIM = 8 + 5 + 3 + 4 + N_RAYS + 4 * K_OBS
 
-BOUNDS = np.array([[-5, -5, 0, H + 5], [W, -5, W + 5, H + 5],
-                   [-5, -5, W + 5, 0], [-5, H, W + 5, H + 5]], dtype=float)
+def _bounds():
+    return np.array([[-5, -5, 0, H + 5], [W, -5, W + 5, H + 5],
+                     [-5, -5, W + 5, 0], [-5, H, W + 5, H + 5]], dtype=float)
+
+
+BOUNDS = _bounds()
 
 
 @dataclass
@@ -86,7 +107,7 @@ class Level:
     pad_top: float = 2.0         # pad top surface y
     pad_w: float = 4.0
     pad_vx: float = 0.0          # pad horizontal speed (bounces between pad_range)
-    pad_range: tuple = (2.0, 18.0)
+    pad_range: tuple = field(default_factory=lambda: (2.0, W - 2.0))
     obstacles: list = field(default_factory=list)
     wind: float = 0.0            # horizontal acceleration m/s^2 (the average, see wind_at)
     wind_amp: float = 0.0        # how far the wind swings either side of that
@@ -112,9 +133,9 @@ class Level:
 class RouteMap:
     """Shortest route distance to the pad around obstacles (a cost-weighted distance field)."""
 
-    def __init__(self, x0=0.0, width=W):
+    def __init__(self, x0=0.0, width=None):
         self.x0 = x0
-        self.ny, self.nx = int(H / GRID), int(width / GRID)
+        self.ny, self.nx = int(H / GRID), int((width or W) / GRID)
         ys = (np.arange(self.ny) + 0.5) * GRID
         xs = x0 + (np.arange(self.nx) + 0.5) * GRID
         self.cx, self.cy = np.meshgrid(xs, ys)
@@ -173,7 +194,7 @@ class RouteMap:
         dp = np.pad(d, 1, constant_values=np.inf)
         inner = dp[1:-1, 1:-1]
         tmp = np.empty_like(d)
-        for _ in range(400):
+        for _ in range(4 * (nx + ny)):    # enough sweeps for the longest detour, stops early once settled
             before = inner.copy()
             for oy, ox, wgt in edges:
                 np.add(dp[oy:oy + ny, ox:ox + nx], wgt, out=tmp)
@@ -326,7 +347,7 @@ class Rocket:
             else:
                 reward -= 80.0
             return reward
-        if self.steps >= MAX_STEPS:
+        if self.steps >= flight_steps():
             self.done, self.result = True, "timeout"
             return reward - 80.0
         phi, d = self.potential()
@@ -396,7 +417,7 @@ class Rocket:
              self.x / W * 2 - 1, self.y / H * 2 - 1, wind / 3,
              (lv.pad_x - self.x) / 10, (lv.pad_top + lv.pad_dy + LAND_HEIGHT - self.y) / 10,
              lv.pad_vx / 3, lv.pad_w / 4, (self.vx - lv.pad_vx) / 10,
-             gx, gy, min(d, 60) / 30,
+             gx, gy, min(d, 150) / 30,
              dwind / 3, lv.gravity / 10, fuel, self.pad_vy()]
         o.extend(rays.tolist())
         feats = np.zeros((K_OBS, 4))

@@ -9,16 +9,15 @@ import numpy as np
 
 from . import sim as _sim
 from .backend import to_host
-from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, FUEL_BONUS, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
+from .sim import (ANG_DAMP, BODY_PTS, DT, FUEL_BONUS, GRID, K_OBS, LAND_HEIGHT, LEG_TIPS,
                   MAX_GIMBAL, MAX_SPIN_ACCEL, PATH_COST, PATH_SLACK, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
-                  RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, W, Level,
+                  RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, Level,
                   RouteMap, bob_at, wind_at)
 
 # per-rocket copies of these Level fields (wind_at and bob_at read them by name off the sim)
 LEVEL_FIELDS = ("wind", "wind_amp", "wind_period", "wind_phase", "gust", "gravity", "fuel",
                 "bob_amp", "bob_period", "bob_phase", "pad_x", "pad_top", "pad_w", "pad_vx")
 
-K_MAX = 6                                   # most blocks any level has, plus slack
 FAR = np.array([1e6, 1e6, 1e6 + 1, 1e6 + 1])  # filler for unused block slots
 RAY_ANG = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
 RAY_DX, RAY_DY = np.cos(RAY_ANG), np.sin(RAY_ANG)
@@ -38,7 +37,8 @@ class BatchSim:
         self.levels: list[Level | None] = [None] * n
         self.routes = [RouteMap() for _ in range(n)]
         self.route_src = [None] * n               # which map object each rocket last copied in
-        self.BOUNDS, self.FAR = xp.asarray(BOUNDS), xp.asarray(FAR)
+        self.k_max = int(3 * _sim.MAP ** 2) + 3     # most blocks any level has at this map size, plus slack
+        self.BOUNDS, self.FAR = xp.asarray(_sim.BOUNDS), xp.asarray(FAR)
         self.BODY_PTS, self.LEG_TIPS = xp.asarray(BODY_PTS), xp.asarray(LEG_TIPS)
         self.RAY_IX, self.RAY_IY = xp.asarray(RAY_IX), xp.asarray(RAY_IY)
         z = lambda: xp.zeros(n)
@@ -51,8 +51,8 @@ class BatchSim:
         self.wind_period += 8.0      # unused slots still need a non-zero period
         self.bob_period += 4.0
         self.steps = xp.zeros(n, dtype=int)
-        self.blocks = xp.tile(self.FAR, (n, K_MAX, 1))
-        self.valid = xp.zeros((n, K_MAX), dtype=bool)
+        self.blocks = xp.tile(self.FAR, (n, self.k_max, 1))
+        self.valid = xp.zeros((n, self.k_max), dtype=bool)
         ny, nx = self.routes[0].ny, self.routes[0].nx
         self.dist = xp.zeros((n, ny, nx))
         self.dir = xp.zeros((n, ny, nx, 2))
@@ -65,7 +65,7 @@ class BatchSim:
                               self.pad_x + self.pad_w / 2, top], axis=1)
 
     def all_rects(self):
-        """(n, 4 + K_MAX + 1, 4): world bounds, blocks, pad last."""
+        """(n, 4 + k_max + 1, 4): world bounds, blocks, pad last."""
         xp = self.xp
         return xp.concatenate([xp.broadcast_to(self.BOUNDS, (self.n, 4, 4)), self.blocks,
                                self.pad_rects()[:, None]], axis=1)
@@ -98,11 +98,11 @@ class BatchSim:
         f = lambda: np.zeros(n)
         x, y, vx, vy, a, lo, hi = f(), f(), f(), f(), f(), f(), f()
         fields = {name: f() for name in LEVEL_FIELDS}
-        blocks = np.tile(FAR, (n, K_MAX, 1))
-        valid = np.zeros((n, K_MAX), dtype=bool)
+        blocks = np.tile(FAR, (n, self.k_max, 1))
+        valid = np.zeros((n, self.k_max), dtype=bool)
         for k, (i, lv, route) in enumerate(zip(idxs, lvs, routes)):
-            if len(lv.obstacles) > K_MAX:
-                raise ValueError(f"at most {K_MAX} blocks per level")
+            if len(lv.obstacles) > self.k_max:
+                raise ValueError(f"at most {self.k_max} blocks per level")
             self.levels[i] = lv
             self.routes[i] = route if route is not None else RouteMap()
             if route is None:
@@ -156,7 +156,7 @@ class BatchSim:
 
     def clearance(self):
         xp = self.xp
-        c = xp.minimum(xp.minimum(self.x, W - self.x), H - self.y)
+        c = xp.minimum(xp.minimum(self.x, _sim.W - self.x), _sim.H - self.y)
         return xp.minimum(c, self.block_dist().min(axis=1)) - 0.6
 
     def potential(self):
@@ -281,7 +281,7 @@ class BatchSim:
             self.y[landed] = self.pad_top[landed] + self.pad_dy[landed] + LAND_HEIGHT
             self.vx[landed] = self.vy[landed] = self.w[landed] = self.a[landed] = 0.0
         reward[crashed] -= 80.0
-        timeout = ~touched & (self.steps >= _sim.MAX_STEPS)
+        timeout = ~touched & (self.steps >= _sim.flight_steps())
         result[timeout] = TIMEOUT
         reward[timeout] -= 80.0
 
@@ -302,10 +302,10 @@ class BatchSim:
         wind, dwind = wind_at(self, self.time(), xp)
         fuel = xp.where(self.fuel > 0, xp.maximum(self.fuel - self.fuel_used, 0.0) / xp.maximum(self.fuel, 1e-9), 1.0)
         core = xp.stack([self.vx / 10, self.vy / 10, xp.sin(self.a), xp.cos(self.a), self.w / 3,
-                         self.x / W * 2 - 1, self.y / H * 2 - 1, wind / 3,
+                         self.x / _sim.W * 2 - 1, self.y / _sim.H * 2 - 1, wind / 3,
                          (self.pad_x - self.x) / 10, (self.pad_top + self.pad_dy + LAND_HEIGHT - self.y) / 10,
                          self.pad_vx / 3, self.pad_w / 4, (self.vx - self.pad_vx) / 10,
-                         gx, gy, xp.minimum(d, 60) / 30,
+                         gx, gy, xp.minimum(d, 150) / 30,
                          dwind / 3, self.gravity / 10, fuel, self.pad_vy()], axis=1)
         dist = xp.where(self.valid, self.block_dist(), xp.inf)
         order = xp.argsort(dist, axis=1)[:, :K_OBS]

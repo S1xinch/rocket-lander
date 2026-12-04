@@ -33,7 +33,8 @@ import zipfile
 
 from . import REPO, __version__
 
-API = f"https://api.github.com/repos/{REPO}/releases/latest"
+# the recent releases, not /releases/latest: GitHub only counts three-part tags as "latest", so it skips 0.8.1.1
+API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
 LOCAL_MANIFEST = "update-manifest.json"
 FULL_IF_PATCH_OVER = 0.7      # download the full zip instead when the patch is this share of it or more
 
@@ -87,13 +88,19 @@ def parse_version(tag):
     return tuple(parts + [0] * (3 - len(parts)))
 
 
+def newest_release(releases):
+    """The published (not draft, not pre-release) release with the highest version number."""
+    ok = [r for r in releases if not r.get("draft") and not r.get("prerelease") and r.get("tag_name")]
+    return max(ok, key=lambda r: parse_version(r["tag_name"]), default={})
+
+
 def check_latest(timeout=8):
     """Returns dict(version, url, notes, newer, assets) or raises on network errors.
     url is the full download; assets maps every asset name to (url, size)."""
     req = urllib.request.Request(API, headers={"User-Agent": "RocketLander-updater",
                                                "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout, context=SSL) as r:
-        data = json.load(r)
+        data = newest_release(json.load(r))
     tag = data.get("tag_name", "0.0.0")
     assets = {a.get("name", ""): (a.get("browser_download_url"), a.get("size") or 0)
               for a in data.get("assets", [])}

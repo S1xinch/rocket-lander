@@ -213,3 +213,23 @@ def test_restart_drops_old_app_environment(monkeypatch):
     env = updater.fresh_env()
     assert "_PYI_APPLICATION_HOME_DIR" not in env and "_MEIPASS2" not in env
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["PATH"] == "keep-me"
+
+
+def test_app_starts_only_one_update_at_a_time(monkeypatch):
+    import os
+    import threading
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    from rocketlander import app as A
+    calls, release = [], threading.Event()
+    monkeypatch.setattr(A.updater, "is_frozen", lambda: True)
+    monkeypatch.setattr(A.updater, "install", lambda info, **kw: (calls.append(1), release.wait(5)))
+    a = A.App(selftest=True)
+    a.update_info = {"version": "9.9.9", "url": "https://example.invalid/x.zip", "assets": {}}
+    a.install_update()
+    a.install_update()          # a second click (or the banner, or an automatic check) while downloading
+    a.check_updates(True)
+    release.set()
+    for t in threading.enumerate():
+        if t is not threading.current_thread() and t.daemon:
+            t.join(1)
+    assert calls == [1] and a.update_dismissed

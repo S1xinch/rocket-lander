@@ -140,6 +140,7 @@ class App:
         self.update_status = ""
         self.update_dismissed = False
         self.update_progress = None
+        self.updating = False          # one install at a time: a second click used to start a second download
         self.log_status = ""
         self.brain_plan = None
         self.confirm_resize = False
@@ -581,6 +582,8 @@ class App:
 
     # ------------------------------------------------------------ updates
     def check_updates(self, manual=False):
+        if self.updating:
+            return
         self.update_status = "Checking for updates..."
 
         def work():
@@ -612,6 +615,10 @@ class App:
         if not updater.is_frozen():
             self.update_status = "Running from source: use 'git pull' to update."
             return
+        if self.updating:
+            return
+        self.updating = True
+        self.update_dismissed = True    # the banner's button would start another download
         self.stop_training(wait=True)   # save progress and don't leave a trainer running behind the restart
 
         def work():
@@ -622,6 +629,7 @@ class App:
             except Exception as e:
                 self.update_status = f"Update failed: {e}"
                 self.update_progress = None
+                self.updating = False
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -933,7 +941,7 @@ class App:
                                flip_device, toggle=lambda: self.device() == "gpu"))
             y += 80
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
-            if self.update_info:
+            if self.update_info and not self.updating:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
                                    self.install_update))
             y = WIN_H - 104

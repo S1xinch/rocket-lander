@@ -1004,7 +1004,10 @@ class App:
                      f"Left: the {sizes[0]} numbers it senses. Right: throttle and engine angle.",
                      "",
                      "Dots light up live as one rocket flies: orange positive, blue negative. Lines are the "
-                     f"{EDGES_PER_LAYER} strongest connections per layer. Hover a dot to see what it is."]
+                     f"{EDGES_PER_LAYER} strongest connections per layer. Hover a dot to see what it is.",
+                     "",
+                     "The graph below shows one output against one input, with a polynomial that matches it. "
+                     "Click an input or output dot to change it."]
             yy = y + 30
             for line in lines:
                 for chunk in (self.wrap(line, PANEL_W - 32) or [""]):
@@ -1126,6 +1129,8 @@ class App:
                     self.sandbox_mouse_down(e.pos, e.button)
                 elif self.screen_name == "creatures":
                     self.creatures.mouse_down(e.pos, e.button)
+                elif self.screen_name == "brain":
+                    self.brain_view.click()
             elif e.type == pygame.MOUSEMOTION and self.screen_name == "sandbox":
                 self.sandbox_mouse_move(e.pos)
             elif e.type == pygame.MOUSEMOTION and self.screen_name == "creatures":
@@ -1151,7 +1156,7 @@ class App:
         elif name == "brain":
             area = pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1)
             live = next((f for f in self.flyers if not f.rocket.done), self.flyers[0])
-            self.brain_view.draw(self.screen, area, self.policy, live.rocket.observe(), mouse,
+            self.brain_view.draw(self.screen, area, self.policy.weights, live.rocket.observe(), mouse,
                                  (self.f_small, self.f_med))
         else:
             self.draw_world()

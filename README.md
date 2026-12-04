@@ -36,6 +36,8 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 - **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. You can also make the wind swing from side to side, switch gravity between Moon, Mars, Earth and a heavy world, set a fuel limit and turn the pad into a bobbing sea barge. Changes apply while the rocket is mid-flight.
 - **Brain**: a live map of the rocket's neural network. The 52 sensor inputs are on the left, the hidden layers in the middle, and throttle and engine angle on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
 
+  Under the map is a graph of one output against one input, with every other input held where it is right now. The grey line is the real brain; the orange line is a degree 5 polynomial fitted to it, and its formula is written above. Click an input dot or an output dot to graph a different pair. A polynomial of the whole brain at once would need hundreds of terms, so the graph sticks to one input at a time, where it matches almost exactly.
+
   The **Brain builder** at the bottom picks the number of hidden layers (1 to 4) and neurons per layer (32 to 512); the standard brain is 2 x 128. Growing keeps what it has learned: wider layers get new neurons that start out switched off, and a new layer goes in just before the output and starts out passing signals straight through, so the rocket flies almost exactly as before and learns from there. Fewer layers or fewer neurons need a fresh brain, and it asks you to click twice first. Old Training Replay snapshots keep working whatever size they were.
 - **Creatures**: build a creature and evolve it (see below).
 - **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays and the number of training processes.
@@ -46,7 +48,7 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
 **Evolve** runs the learning. It's a genetic algorithm rather than the rocket's PPO:
 
-1. A population (200 by default) of the same creature gets random brains. Each brain is a small network: it senses every joint's position and speed, which joints touch the ground, how stretched each muscle is and a clock, and outputs one number per muscle.
+1. A population (200 by default) of the same creature gets random brains. Each brain is a small network: it senses every joint's position and speed, which joints touch the ground, how stretched each muscle is and a clock, and outputs one number per muscle. In Evolve or Gallery, **Show brain** swaps the creature for a live map of the leader's brain, with the same input-versus-output graph as the rocket's Brain tab.
 2. They all try the task. The scores are distance for Run, Obstacles and Swim, how high the lowest joint gets for Jump, height reached for Climb, and for Fly the average height of the lowest joint over the whole run (plus a little for moving right while in the air).
 3. The best 5% go through unchanged. The rest of the next generation are children of good parents (picked by small tournaments from the top half), mixing their genes and with a few random mutations.
 

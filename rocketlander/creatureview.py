@@ -11,8 +11,9 @@ import numpy as np
 import pygame
 
 from . import evolver
-from .creatures import (BRAINS, MAX_JOINTS, MIN_LEN, PRESETS, TASKS, WORLDS, Body, layer_sizes, make_world,
-                        n_genes, n_shape, random_genomes)
+from .brainview import BrainView
+from .creatures import (BRAINS, MAX_JOINTS, MIN_LEN, MUSCLE_RANGE, PRESETS, TASKS, WORLDS, Body, input_names,
+                        layer_sizes, make_world, n_genes, n_shape, random_genomes)
 from .trainer import stop_background
 
 INK = (33, 37, 45)
@@ -77,6 +78,9 @@ class CreatureScreen:
         self.items = []               # gallery entries
         self.pick = None              # the gallery entry being replayed
         self.confirm_delete = False
+        self.show_brain = False
+        self.brain_view = BrainView(outputs=[], last="tanh",
+                                    label=lambda k, v: f"Muscle {k + 1}: {v * MUSCLE_RANGE * 100:+.0f}%")
         self.load_progress()
 
     # ------------------------------------------------------------ progress
@@ -176,7 +180,7 @@ class CreatureScreen:
 
     def _replay(self, body, task, world, hidden, genomes, fits, gen):
         w, layers = make_world(body, task, genomes, layer_sizes(body, hidden), gravity=WORLDS[world][1])
-        return {"world": w, "layers": layers, "fits": fits, "gen": gen, "pause": 0, "body": body, "task": task,
+        return {"world": w, "layers": layers, "brain": [(a[0], b[0]) for a, b in layers], "fits": fits, "gen": gen, "pause": 0, "body": body, "task": task,
                 "place": WORLDS[world][0]}
 
     def update(self):
@@ -270,6 +274,9 @@ class CreatureScreen:
         return False
 
     def mouse_down(self, pos, button):
+        if self.mode != "build" and self.show_brain:
+            self.brain_view.click()
+            return
         if self.mode != "build" or not self.area.collidepoint(pos) or not self.editable():
             return
         if button == 3 or self.tool == "delete":
@@ -448,6 +455,11 @@ class CreatureScreen:
                        toggle=lambda m=m: self.mode == m)
                 for i, (m, label) in enumerate([("build", "Build"), ("evolve", "Evolve"), ("gallery", "Gallery")])]
         y = y0 + 110
+        if self.mode != "build":
+            a = self.area
+            btns.append(Button((a.right - 120, a.y + 10, 110, 30), lambda: "Show creature" if self.show_brain
+                               else "Show brain", lambda: setattr(self, "show_brain", not self.show_brain),
+                               toggle=lambda: self.show_brain))
         if self.mode == "build":
             for i, (key, label) in enumerate(TOOLS):
                 btns.append(Button((x0 + i % 3 * (w3 + 4), y + i // 3 * 34, w3, 30), label,
@@ -588,6 +600,12 @@ class CreatureScreen:
         pygame.draw.rect(scr, (255, 255, 255), area)
         if self.mode == "build":
             self.draw_build(scr, mouse)
+        elif self.show_brain and self.replay:
+            r = self.replay
+            v = self.brain_view
+            v.inputs = input_names(r["body"])
+            v.outputs = [f"Muscle {i}" for i in range(1, len(r["body"].muscles) + 1)]
+            v.draw(scr, area, r["brain"], r["world"].observe()[0], mouse, (self.app.f_small, self.app.f_med))
         else:
             self.draw_evolve(scr)
 

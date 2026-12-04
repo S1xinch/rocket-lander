@@ -249,12 +249,15 @@ class App:
                 msg = self.train_out.get_nowait()
                 if msg["type"] == "update":
                     latest = msg
+                    if not msg.get("mlx"):
+                        self.train_status = self.train_status.replace(", learning on the Mac's GPU", "")
                     self.train_log = (self.train_log + msg["log"])[-6:]
                 elif msg["type"] == "started":
                     self.train_workers = msg["workers"]
                     self.train_log = (self.train_log + msg.get("log", []))[-6:]
                     self.train_status = ("Training on the NVIDIA GPU" if msg.get("device") == "gpu"
-                                         else f"Training on {msg['workers']} CPU processes")
+                                         else f"Training on {msg['workers']} CPU processes"
+                                         + (", learning on the Mac's GPU" if msg.get("mlx") else ""))
                     self.policy.meta = msg["meta"]
                 elif msg["type"] == "error":
                     self.train_status = msg["msg"]
@@ -1227,6 +1230,10 @@ def main():
         return
     if "--swap-check" in args:
         updater.swap_check(args[args.index("--swap-check") + 1])
+        return
+    if "--learn-bench" in args:
+        from . import mlxlearn
+        mlxlearn.bench()
         return
     if "--evolve-check" in args:
         evolver.evolve_check(float(args[args.index("--evolve-check") + 1]))

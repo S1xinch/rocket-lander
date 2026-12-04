@@ -104,6 +104,10 @@ python main.py
 
 Then set **Settings > Train on** to **GPU** (or run `python train.py --device gpu`). It flies 512 rockets at once in 32-step bursts, with a learning rate that adjusts itself every round depending on how much the brain just changed. More rockets or shorter bursts sounded faster but made the brain learn far less from each step, so the rockets just hovered. If CuPy or the card isn't usable it says why and trains on the CPU instead. The downloadable exe doesn't include GPU support yet.
 
+## Training on a Mac's GPU
+
+On an Apple Silicon Mac the rockets still fly on the CPU processes, but the learning maths (the part that updates the networks after every round) can run on the Mac's GPU with Apple's MLX, which comes with the Mac app. The networks, losses and settings are exactly the same as on the CPU. The first rounds try both and it keeps whichever is faster on your Mac, so it never makes training slower. The Train panel says "learning on the Mac's GPU" while it's in use. `python main.py --learn-bench` times one learning round each way.
+
 ## Running from source
 
 ```

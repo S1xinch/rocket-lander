@@ -193,7 +193,10 @@ class Trainer:
             elif sys.platform == "darwin":
                 log(f"Apple GPU not usable for learning ({why}) - learning on the CPU.")
         self.learn_times = []     # first rounds: try MLX and the CPU, then keep whichever learns faster
-        self.hist = collections.defaultdict(lambda: collections.deque(maxlen=PASS_WINDOW))
+        # thousands of rockets finish 150 flights a level in a blink, so the rate would only show the latest
+        # handful and jump about; let the window cover at least one round of every rocket
+        self.window = max(PASS_WINDOW, self.rockets())
+        self.hist = collections.defaultdict(lambda: collections.deque(maxlen=self.window))
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)
         self.workers = []
@@ -233,24 +236,25 @@ class Trainer:
     def rates(self):
         return {str(k): round(float(np.mean(v)), 3) for k, v in sorted(self.hist.items()) if len(v)}
 
+    def rockets(self):
+        """How many rockets fly at once."""
+        if self.method == "es":
+            size = sum(p.size for p in self.agent.actor.params)
+            n = min(ES_ENVS[self.device], max(64, ES_FLOATS // size))
+            return n - n % 2
+        if self.method == "sac":
+            return SAC_SETUP[self.device]["envs"]
+        if self.device == "gpu":
+            return GPU_ENVS
+        return LOCAL_ENVS if self.n_workers <= 1 else self.n_workers * self.envs_per_worker
+
     # ---- workers
     def start_workers(self):
         self.lock = take_lock(self.brain)
         if self.lock is None:
             raise RuntimeError("This brain is already being trained by another window or train.py.")
-        if self.method == "es":
-            size = sum(p.size for p in self.agent.actor.params)
-            n = min(ES_ENVS[self.device], max(64, ES_FLOATS // size))
-            self.local_envs = EnvSet(n - n % 2, self.seed, self.xp)
-            return
-        if self.method == "sac":
-            self.local_envs = EnvSet(SAC_SETUP[self.device]["envs"], self.seed, self.xp)
-            return
-        if self.device == "gpu":
-            self.local_envs = EnvSet(GPU_ENVS, self.seed, self.xp)
-            return
-        if self.n_workers <= 1:
-            self.local_envs = EnvSet(LOCAL_ENVS, self.seed)
+        if self.method != "ppo" or self.device == "gpu" or self.n_workers <= 1:
+            self.local_envs = EnvSet(self.rockets(), self.seed, self.xp)
             return
         ctx = mp.get_context("spawn")
         for i in range(self.n_workers):
@@ -314,7 +318,7 @@ class Trainer:
         self.sps = n / max(time.time() - t0, 1e-6)
         h = self.hist[p["level"]]
         leveled = False
-        if p["level"] < TOP_LEVEL and len(h) >= PASS_WINDOW and np.mean(h) >= PASS_RATE[p["level"]]:
+        if p["level"] < TOP_LEVEL and len(h) >= self.window and np.mean(h) >= PASS_RATE[p["level"]]:
             p["level"] += 1
             leveled = True
             self.log(f"Level up: {p['level']} {LEVEL_NAMES[p['level']]} at {p['timesteps']:,} steps")

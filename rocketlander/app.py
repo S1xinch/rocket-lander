@@ -118,6 +118,7 @@ class App:
         self.policy = None
         self.reload_brain()
         self.train_proc = None
+        self.train_method = None     # the method the running trainer uses
         self.train_cmd = None
         self.train_out = None
         self.train_status = "Not training" if brain_ok else "This version's rocket sees differently, so your old brain was moved aside. Training starts fresh."
@@ -185,6 +186,10 @@ class App:
     def goto(self, key):
         if self.screen_name in ("train", "brain") and key not in ("train", "brain"):
             self.reload_brain()
+        if self.screen_name == "settings" and key != "settings" and self.training() \
+                and self.train_method != self.cfg.get("train_method", "ppo"):
+            self.stop_training(wait=True)    # the learning method changed: switch now, not next time
+            self.start_training()
         self.screen_name = key
         self.drag = None
         {"train": self.start_train_view, "watch": self.start_watch, "replay": self.start_replay,
@@ -223,6 +228,7 @@ class App:
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
                                             self.device(), self.cfg.get("train_method", "ppo")))
         self.train_proc.start()
+        self.train_method = self.cfg.get("train_method", "ppo")
         self.train_status = "Starting..."
 
     def device(self):
@@ -1100,7 +1106,7 @@ class App:
             tw = self.cfg.get("train_workers", 0)
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
-            for i, chunk in enumerate(self.wrap(gpu_line + " Changes apply next time training starts.", PANEL_W - 32)):
+            for i, chunk in enumerate(self.wrap(gpu_line + " The device changes next time training starts. A new learning method takes over when you leave Settings.", PANEL_W - 32)):
                 self.text(chunk, (x0, TOP_H + 446 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:

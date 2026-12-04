@@ -40,7 +40,7 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
   The **Brain builder** at the bottom picks the number of hidden layers (1 to 4) and neurons per layer (32 to 512); the standard brain is 2 x 128. Growing keeps what it has learned: wider layers get new neurons that start out switched off, and a new layer goes in just before the output and starts out passing signals straight through, so the rocket flies almost exactly as before and learns from there. Fewer layers or fewer neurons need a fresh brain, and it asks you to click twice first. Old Training Replay snapshots keep working whatever size they were.
 - **Creatures**: build a creature and evolve it (see below).
-- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays, the number of training processes and the learning method (PPO, Evolution or SAC, see below).
+- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays, the number of training processes, the learning method (PPO, Evolution or SAC, see below) and the flight time limit (10 seconds to about a minute; 17 by default). A longer limit gives the rocket time to try careful, slow landings; a shorter one makes it hurry. Training changes take effect when you leave Settings.
 
 ## Creatures
 

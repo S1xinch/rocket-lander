@@ -16,8 +16,15 @@ MAX_THRUST = 18.0          # m/s^2 at full throttle
 MAX_GIMBAL = 0.15          # radians
 DT = 1.0 / 30.0
 SUBSTEPS = 2
-MAX_STEPS = 500
+MAX_STEPS = 500            # flight time limit; Settings can change it with set_max_steps
+FLIGHT_STEPS = (300, 500, 750, 1000, 1500, 2000)   # the choices Settings offers (10 s to about a minute)
 ANG_DAMP = 0.6
+
+
+def set_max_steps(n):
+    """Change the flight time limit for this process (each training process sets its own)."""
+    global MAX_STEPS
+    MAX_STEPS = int(n)
 MAX_SPIN_ACCEL = 4.0       # rad/s^2 at full throttle and full gimbal
 RCS_ACCEL = 1.5            # m/s^2 sideways from the side thrusters at full push
 RCS_SPIN = 2.0             # rad/s^2 they add, since they sit up by the nose

@@ -15,7 +15,7 @@ import copy
 from .batch import NONE, RESULT_NAMES
 from .backend import to_host
 from .ppo import Adam
-from .sim import MAX_STEPS
+from . import sim as _sim
 
 SIGMA = 0.02          # how far each copy is nudged
 LR = 0.01
@@ -57,7 +57,7 @@ class ES:
         alive[:n] = True
         outcome = xp.zeros(sim.n, dtype=int)
         steps = 0
-        for _ in range(MAX_STEPS + 1):
+        for _ in range(_sim.MAX_STEPS + 1):
             x = sim.observe()[:n]
             last = len(nudged) // 2 - 1
             for i in range(last + 1):

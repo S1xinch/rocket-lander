@@ -120,14 +120,27 @@ jobs:
           python main.py --train-check 40
           python main.py --evolve-check 30
 
+      - name: Time learning on the CPU and on the Apple GPU (MLX)
+        timeout-minutes: 5
+        run: python main.py --learn-bench | tee bench.txt
+
       - name: Build app, dmg and update zip
         run: |
           pyinstaller --windowed --name RocketLander --icon assets/icon.png \
             --osx-bundle-identifier io.github.s1xinch.rocketlander \
+            --collect-all mlx \
             --add-data "assets:assets" main.py
           ditto -c -k --keepParent dist/RocketLander.app dist/RocketLander-mac.zip
           mkdir dmg && cp -R dist/RocketLander.app dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname "Rocket Lander" -srcfolder dmg -ov -format UDZO dist/RocketLander.dmg
+
+      - name: Check the built app can use MLX too
+        timeout-minutes: 5
+        run: |
+          dist/RocketLander.app/Contents/MacOS/RocketLander --learn-bench | tee bench-app.txt
+          if grep -q "^mlx: yes" bench.txt && ! grep -q "^mlx: yes" bench-app.txt; then
+            echo "MLX works from source but not in the built app"; exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

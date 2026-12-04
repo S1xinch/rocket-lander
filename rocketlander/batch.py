@@ -9,14 +9,15 @@ import numpy as np
 
 from . import sim as _sim
 from .backend import to_host
-from .sim import (ANG_DAMP, BODY_PTS, DT, FUEL_BONUS, GRID, K_OBS, LAND_HEIGHT, LEG_TIPS,
+from .sim import (ANG_DAMP, BODY_PTS, CP_BONUS, CP_RADIUS, DT, FUEL_BONUS, GRID, K_OBS, LAND_HEIGHT, LEG_TIPS,
                   MAX_GIMBAL, MAX_SPIN_ACCEL, PATH_COST, PATH_SLACK, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, Level,
-                  RouteMap, bob_at, wind_at)
+                  RouteMap, bob_at, engine_out, wind_at)
 
 # per-rocket copies of these Level fields (wind_at and bob_at read them by name off the sim)
 LEVEL_FIELDS = ("wind", "wind_amp", "wind_period", "wind_phase", "gust", "gravity", "fuel",
-                "bob_amp", "bob_period", "bob_phase", "pad_x", "pad_top", "pad_w", "pad_vx")
+                "bob_amp", "bob_period", "bob_phase", "pad_x", "pad_top", "pad_w", "pad_vx",
+                "time_mult", "fail_at", "fail_for", "fail_part")
 
 FAR = np.array([1e6, 1e6, 1e6 + 1, 1e6 + 1])  # filler for unused block slots
 RAY_ANG = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
@@ -47,6 +48,8 @@ class BatchSim:
         for name in LEVEL_FIELDS:
             setattr(self, name, z())
         self.pad_lo, self.pad_hi, self.pad_dy, self.fuel_used = z(), z(), z(), z()
+        self.cp_x, self.cp_y, self.cp_left = z(), z(), z()    # checkpoint still to fly through (Moon mission)
+        self.cp_host = np.zeros(n, dtype=bool)                  # cp_left kept on the CPU too, for route maps
         self.pad_slot = z()          # half-metre slot each moving pad's route map was built for
         self.wind_period += 8.0      # unused slots still need a non-zero period
         self.bob_period += 4.0
@@ -76,7 +79,7 @@ class BatchSim:
         for i in idxs:
             lv, r = self.levels[i], self.routes[i]
             solids = np.vstack([np.array(lv.obstacles, dtype=float).reshape(-1, 4), [lv.pad_rect()]])
-            r.build(lv, solids)
+            r.build(lv, solids, lv.checkpoint if self.cp_host[i] else None)
             if self.route_src[i] is not r.dist:
                 changed.append(i)
                 dists.append(r.dist)
@@ -96,7 +99,7 @@ class BatchSim:
         """Fresh rockets in several envs at once (one copy to the GPU per field instead of one per rocket)."""
         xp, n = self.xp, len(idxs)
         f = lambda: np.zeros(n)
-        x, y, vx, vy, a, lo, hi = f(), f(), f(), f(), f(), f(), f()
+        x, y, vx, vy, a, lo, hi, cpx, cpy = f(), f(), f(), f(), f(), f(), f(), f(), f()
         fields = {name: f() for name in LEVEL_FIELDS}
         blocks = np.tile(FAR, (n, self.k_max, 1))
         valid = np.zeros((n, self.k_max), dtype=bool)
@@ -113,12 +116,15 @@ class BatchSim:
             for name, arr in fields.items():
                 arr[k] = getattr(lv, name)
             lo[k], hi[k] = lv.pad_range
+            self.cp_host[i] = lv.checkpoint is not None
+            cpx[k], cpy[k] = lv.checkpoint or (0.0, 0.0)
             m = len(lv.obstacles)
             if m:
                 blocks[k, :m] = lv.obstacles
                 valid[k, :m] = True
         I = xp.asarray(np.array(idxs))
         for name, val in (("x", x), ("y", y), ("vx", vx), ("vy", vy), ("a", a), ("pad_lo", lo), ("pad_hi", hi),
+                          ("cp_x", cpx), ("cp_y", cpy), ("cp_left", self.cp_host[idxs].astype(float)),
                           ("blocks", blocks), ("valid", valid), *fields.items()):
             getattr(self, name)[I] = xp.asarray(val)
         self.fuel_used[I] = 0.0
@@ -162,7 +168,7 @@ class BatchSim:
     def potential(self):
         xp = self.xp
         d, _, _ = self.route_query()
-        near = xp.exp(-d / 4.0)
+        near = xp.where(self.cp_left > 0, 0.0, xp.exp(-d / 4.0))
         vrel = xp.hypot(self.vx - self.pad_vx, self.vy - self.pad_vy())
         danger = xp.maximum(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * xp.abs(self.a) - 0.5 * xp.abs(self.w)
@@ -203,6 +209,9 @@ class BatchSim:
         rcs = xp.clip(actions[:, 2], -1, 1) if actions.shape[1] > 2 else xp.zeros(self.n)
         limited = self.fuel > 0
         left = xp.maximum(self.fuel - self.fuel_used, 0.0)
+        main_out, side_out = engine_out(self, self.time())
+        thr = xp.where(main_out, 0.0, thr)
+        rcs = xp.where(side_out, 0.0, rcs)
         thr = xp.where(limited, xp.minimum(thr, left / DT), thr)
         rcs = xp.where(limited & (left - thr * DT <= 0), 0.0, rcs)
         self.fuel_used += (thr + RCS_FUEL * xp.abs(rcs)) * DT
@@ -266,7 +275,7 @@ class BatchSim:
         vy = self.vy - self.pad_vy()
         soft = ((xp.abs(self.vx - self.pad_vx) < SAFE_VX) & (vy > -SAFE_VY) &
                 (xp.abs(self.a) < SAFE_ANGLE) & (xp.abs(self.w) < SAFE_SPIN))
-        landed = touched & ~other & legs_on & only_legs & soft
+        landed = touched & ~other & legs_on & only_legs & soft & (self.cp_left == 0)
         crashed = touched & ~landed
         result[crashed] = CRASHED
         result[landed] = LANDED
@@ -281,15 +290,25 @@ class BatchSim:
             self.y[landed] = self.pad_top[landed] + self.pad_dy[landed] + LAND_HEIGHT
             self.vx[landed] = self.vy[landed] = self.w[landed] = self.a[landed] = 0.0
         reward[crashed] -= 80.0
-        timeout = ~touched & (self.steps >= _sim.flight_steps())
+        timeout = ~touched & (self.steps >= _sim.flight_steps() * self.time_mult)
         result[timeout] = TIMEOUT
         reward[timeout] -= 80.0
 
         going = result == NONE
+        reached = None
+        if self.cp_host.any():
+            reached = going & (self.cp_left > 0) & (xp.hypot(self.x - self.cp_x, self.y - self.cp_y) < CP_RADIUS)
+            hit = to_host(xp.nonzero(reached)[0])
+            if len(hit):           # now head for the pad; the shaping restarts from the new route below
+                self.cp_left[xp.asarray(hit)] = 0.0
+                self.cp_host[hit] = False
+                self._routes(hit)
+                reward[reached] += CP_BONUS
         phi, d = self.potential()
         moved = xp.hypot(self.vx, self.vy) * DT
         wasted = xp.minimum(xp.maximum(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
-        reward[going] += phi[going] - self.phi[going] - PATH_COST * wasted[going]
+        shaped = going if reached is None else going & ~reached
+        reward[shaped] += phi[shaped] - self.phi[shaped] - PATH_COST * wasted[shaped]
         self.phi = xp.where(going, phi, self.phi)
         self.route_d = xp.where(going, d, self.route_d)
         return reward, result
@@ -301,9 +320,12 @@ class BatchSim:
         rays = self.rays(self.all_rects()) / RAY_MAX
         wind, dwind = wind_at(self, self.time(), xp)
         fuel = xp.where(self.fuel > 0, xp.maximum(self.fuel - self.fuel_used, 0.0) / xp.maximum(self.fuel, 1e-9), 1.0)
+        cp = self.cp_left > 0
+        tx = xp.where(cp, self.cp_x, self.pad_x)
+        ty = xp.where(cp, self.cp_y, self.pad_top + self.pad_dy + LAND_HEIGHT)
         core = xp.stack([self.vx / 10, self.vy / 10, xp.sin(self.a), xp.cos(self.a), self.w / 3,
                          self.x / _sim.W * 2 - 1, self.y / _sim.H * 2 - 1, wind / 3,
-                         (self.pad_x - self.x) / 10, (self.pad_top + self.pad_dy + LAND_HEIGHT - self.y) / 10,
+                         (tx - self.x) / 10, (ty - self.y) / 10,
                          self.pad_vx / 3, self.pad_w / 4, (self.vx - self.pad_vx) / 10,
                          gx, gy, xp.minimum(d, 150) / 30,
                          dwind / 3, self.gravity / 10, fuel, self.pad_vy()], axis=1)
@@ -315,6 +337,8 @@ class BatchSim:
                           ((b[..., 1] + b[..., 3]) / 2 - self.y[:, None]) / 10,
                           (b[..., 2] - b[..., 0]) / 20, (b[..., 3] - b[..., 1]) / 20], axis=2)
         feats = xp.where(ok, feats, 0.0).reshape(self.n, -1)
-        obs = xp.concatenate([core, rays, feats], axis=1)
+        main_out, side_out = engine_out(self, self.time())
+        new = xp.stack([main_out.astype(float), side_out.astype(float), self.cp_left], axis=1)
+        obs = xp.concatenate([core, rays, feats, new], axis=1)
         assert obs.shape[1] == OBS_DIM
         return xp.clip(obs, -5, 5).astype(xp.float32)

@@ -65,6 +65,8 @@ SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, leve
 PATH_COST = 0.3           # per metre flown that doesn't bring the rocket closer along its route (arcs, detours)
 PATH_SLACK = 0.9          # route distances are measured on a grid, so straight flight shows about 90% as progress
 FUEL_BONUS = 30.0          # extra landing reward for fuel left over, on levels with a fuel limit
+CP_RADIUS = 2.0            # how close the rocket's centre must get to a checkpoint to tick it off
+CP_BONUS = 50.0            # reward for ticking off the checkpoint
 WORLDS = {"Moon": 1.6, "Mars": 3.7, "Earth": G, "Heavy": 15.0}
 
 
@@ -85,12 +87,19 @@ def bob_at(lv, t, xp=np):
     return lv.bob_amp * xp.sin(k * t + lv.bob_phase), lv.bob_amp * k * xp.cos(k * t + lv.bob_phase)
 
 
+def engine_out(lv, t):
+    """Engine failure at time t: (main engine out, side thrusters out). Works on one level or a batch."""
+    on = (lv.fail_for > 0) & (t >= lv.fail_at) & (t < lv.fail_at + lv.fail_for)
+    return on & (lv.fail_part == 1), on & (lv.fail_part == 2)
+
+
 def softness(vy, vx_rel, angle):
     """0 at the edge of what counts as a landing, 1 for a perfect feather-light touchdown."""
     return (0.6 * (1 - abs(vy) / SAFE_VY) + 0.2 * (1 - abs(vx_rel) / SAFE_VX)
             + 0.2 * (1 - abs(angle) / SAFE_ANGLE))
 
-OBS_DIM = 8 + 5 + 3 + 4 + N_RAYS + 4 * K_OBS
+NEW_INPUTS = 3             # added in 0.8.8 (engine out, side thrusters out, checkpoints left); older brains get zero weights
+OBS_DIM = 8 + 5 + 3 + 4 + N_RAYS + 4 * K_OBS + NEW_INPUTS
 
 def _bounds():
     return np.array([[-5, -5, 0, H + 5], [W, -5, W + 5, H + 5],
@@ -123,6 +132,12 @@ class Level:
     spawn: tuple = (10.0, 26.0)
     spawn_v: tuple = (0.0, 0.0)
     spawn_angle: float = 0.0
+    checkpoint: tuple | None = None   # (x, y) to fly through before the pad counts (the Moon mission)
+    moon: tuple | None = None         # the Moon's rect (also in obstacles), so the app can draw it round
+    time_mult: float = 1.0       # longer flight limit for long trips
+    fail_at: float = 0.0         # engine failure: when it starts (seconds),
+    fail_for: float = 0.0        # how long it lasts (0 = no failure),
+    fail_part: int = 0           # and what fails: 1 main engine, 2 side thrusters
     name: str = ""
 
     def pad_rect(self):
@@ -143,15 +158,16 @@ class RouteMap:
         self.key = None
         self.cache = {}       # a moving pad keeps revisiting the same spots
 
-    def build(self, level: Level, solids: np.ndarray):
-        key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids[:-1].tobytes())  # last row is the pad
+    def build(self, level: Level, solids: np.ndarray, goal=None):
+        """Route to the pad, or to goal (x, y) instead when given (a checkpoint)."""
+        key = (round(level.pad_x * 2) / 2, level.pad_top, level.pad_w, solids[:-1].tobytes(), goal)  # last row is the pad
         if key == self.key:
             return
         self.key = key
         if key in self.cache:
             self.dist, self.dir = self.cache[key]
             return
-        if level.pad_vx and len(solids) == 1:
+        if level.pad_vx and len(solids) == 1 and goal is None:
             # moving pad, no blocks: the map just slides with the pad, so cut it out of one wide map
             nx = self.nx
             tkey = (level.pad_top, level.pad_w)
@@ -184,7 +200,10 @@ class RouteMap:
         cols = np.where((self.cx[0] >= x0) & (self.cx[0] <= x1))[0]
         if len(cols) == 0:
             cols = [min(max(int((pad_x - self.x0) / GRID), 0), self.nx - 1)]
-        d[ty, cols] = 0.0
+        if goal is not None:
+            d[np.hypot(self.cx - goal[0], self.cy - goal[1]) < CP_RADIUS] = 0.0
+        else:
+            d[ty, cols] = 0.0
         ny, nx = self.ny, self.nx
         cp = np.pad(cost, 1, constant_values=1000.0)
         shifts = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
@@ -272,6 +291,7 @@ class Rocket:
         self.done = False
         self.result = None     # "landed", "crashed", "timeout"
         self.fuel_used = 0.0
+        self.cp_left = int(lv.checkpoint is not None)
         lv.pad_dy = float(bob_at(lv, 0.0)[0])
         self.refresh_level()
         self.phi, self.route_d = self.potential()
@@ -283,7 +303,10 @@ class Rocket:
         self.pad = np.array([lv.pad_rect()])
         self.solids = np.vstack([self.obs_rects, self.pad])
         self.all_rects = np.vstack([BOUNDS, self.solids])
-        self.route.build(lv, self.solids)
+        self.route.build(lv, self.solids, self.goal())
+
+    def goal(self):
+        return self.level.checkpoint if self.cp_left else None
 
     # ---- physics -----------------------------------------------------
     def body_points(self, pts):
@@ -298,6 +321,8 @@ class Rocket:
         gim = float(np.clip(action[1], -1, 1)) * MAX_GIMBAL
         rcs = float(np.clip(action[2], -1, 1)) if len(action) > 2 else 0.0   # brains from before 0.9 have no side thrusters
         lv = self.level
+        main_out, side_out = engine_out(lv, self.steps * DT)
+        thr, rcs = (0.0 if main_out else thr), (0.0 if side_out else rcs)
         if lv.fuel:
             left = max(lv.fuel - self.fuel_used, 0.0)
             thr = min(thr, left / DT)
@@ -330,7 +355,7 @@ class Rocket:
             self.pad[0] = lv.pad_rect()
             self.solids[-1] = self.pad[0]
             self.all_rects[-1] = self.pad[0]
-            self.route.build(lv, self.solids)
+            self.route.build(lv, self.solids, self.goal())
         if lv.bob_amp:
             lv.pad_dy = float(bob_at(lv, (self.steps + 1) * DT)[0])
             self.pad[0] = lv.pad_rect()
@@ -347,9 +372,14 @@ class Rocket:
             else:
                 reward -= 80.0
             return reward
-        if self.steps >= flight_steps():
+        if self.steps >= flight_steps() * lv.time_mult:
             self.done, self.result = True, "timeout"
             return reward - 80.0
+        if self.cp_left and math.hypot(self.x - lv.checkpoint[0], self.y - lv.checkpoint[1]) < CP_RADIUS:
+            self.cp_left = 0           # now head for the pad; restart the shaping from the new route
+            self.route.build(lv, self.solids)
+            self.phi, self.route_d = self.potential()
+            return reward + CP_BONUS
         phi, d = self.potential()
         moved = math.hypot(self.vx, self.vy) * DT
         reward += phi - self.phi - PATH_COST * min(max(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
@@ -358,7 +388,7 @@ class Rocket:
 
     def potential(self):
         d, _, _ = self.route.query(self.x, self.y)
-        near = math.exp(-d / 4.0)
+        near = 0.0 if self.cp_left else math.exp(-d / 4.0)   # only slow down for the pad, not the checkpoint
         vrel = math.hypot(self.vx - self.level.pad_vx, self.vy - self.pad_vy())
         danger = max(0.0, 2.5 - self.clearance())
         return (-1.0 * d - (0.3 + 2.5 * near) * vrel - 4.0 * abs(self.a) - 0.5 * abs(self.w)
@@ -399,7 +429,7 @@ class Rocket:
         soft = (abs(self.vx - lv.pad_vx) < SAFE_VX and vy > -SAFE_VY and
                 abs(self.a) < SAFE_ANGLE and abs(self.w) < SAFE_SPIN)
         self.done = True
-        self.result = "landed" if (legs_on and only_legs and soft) else "crashed"
+        self.result = "landed" if (legs_on and only_legs and soft and not self.cp_left) else "crashed"
         if self.result == "landed":
             self.soft_bonus = SOFT_BONUS * softness(vy, self.vx - lv.pad_vx, self.a)
             self.y = lv.pad_top + lv.pad_dy + LAND_HEIGHT
@@ -413,9 +443,10 @@ class Rocket:
         rays = ray_distances(self.x, self.y, self.all_rects) / RAY_MAX
         wind, dwind = wind_at(lv, self.steps * DT)
         fuel = max(lv.fuel - self.fuel_used, 0.0) / lv.fuel if lv.fuel else 1.0
+        tx, ty = lv.checkpoint if self.cp_left else (lv.pad_x, lv.pad_top + lv.pad_dy + LAND_HEIGHT)
         o = [self.vx / 10, self.vy / 10, math.sin(self.a), math.cos(self.a), self.w / 3,
              self.x / W * 2 - 1, self.y / H * 2 - 1, wind / 3,
-             (lv.pad_x - self.x) / 10, (lv.pad_top + lv.pad_dy + LAND_HEIGHT - self.y) / 10,
+             (tx - self.x) / 10, (ty - self.y) / 10,
              lv.pad_vx / 3, lv.pad_w / 4, (self.vx - lv.pad_vx) / 10,
              gx, gy, min(d, 150) / 30,
              dwind / 3, lv.gravity / 10, fuel, self.pad_vy()]
@@ -431,4 +462,5 @@ class Rocket:
                 feats[k] = [((x0 + x1) / 2 - self.x) / 10, ((y0 + y1) / 2 - self.y) / 10,
                             (x1 - x0) / 20, (y1 - y0) / 20]
         o.extend(feats.ravel().tolist())
+        o.extend([float(f) for f in engine_out(lv, self.steps * DT)] + [self.cp_left])
         return np.clip(np.array(o, dtype=np.float32), -5, 5)

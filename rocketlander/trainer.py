@@ -21,7 +21,7 @@ from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
-from .es import ES
+from .es import CLEAN, ES
 from .sac import SAC
 from . import sim
 from .sim import ACT_DIM, OBS_DIM, RouteMap
@@ -200,7 +200,7 @@ class Trainer:
         self.learn_times = []     # first rounds: try MLX and the CPU, then keep whichever learns faster
         # thousands of rockets finish 150 flights a level in a blink, so the rate would only show the latest
         # handful and jump about; let the window cover at least one round of every rocket
-        self.window = max(PASS_WINDOW, self.rockets())
+        self.window = max(PASS_WINDOW, self.rockets() // (CLEAN if self.method == "es" else 1))
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=self.window))
         for k, v in self.progress["hist"].items():
             self.hist[int(k)].extend(v)

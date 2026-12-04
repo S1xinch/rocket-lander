@@ -15,6 +15,7 @@ DEFAULTS = {
     "train_device": "auto",      # "auto" (GPU if usable), "cpu" or "gpu"
     "train_method": "ppo",       # "ppo", "es" (evolution strategies) or "sac"
     "max_steps": 500,            # flight time limit in sim steps (30 a second)
+    "random_spawn": False,       # training rockets start anywhere clear on the map, not just along the top
     "fullscreen": False,         # F11 switches
 }
 

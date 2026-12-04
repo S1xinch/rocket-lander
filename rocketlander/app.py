@@ -51,6 +51,7 @@ RED = (210, 60, 50)
 PANEL = (250, 251, 253)
 LINE = (210, 214, 222)
 ACCENT = (30, 90, 200)
+METHOD_LABELS = {"ppo": "PPO", "es": "Evolution (slow, experimental)", "sac": "SAC"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -109,7 +110,7 @@ class App:
         except (pygame.error, FileNotFoundError):
             pass
         self.cfg = settings.load()
-        sim.set_max_steps(self.cfg.get("max_steps", sim.MAX_STEPS))
+        trainer.apply_options(self.train_options())
         self.selftest = selftest
         self.open_window()
         self.clock = pygame.time.Clock()
@@ -234,8 +235,11 @@ class App:
     def brain_meta(self):
         return self.policy.meta if self.policy and not self.policy.meta.get("untrained") else {}
 
+    def train_options(self):
+        return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False)}
+
     def wanted_setup(self):
-        return self.cfg.get("train_method", "ppo"), sim.MAX_STEPS, self.device()
+        return self.cfg.get("train_method", "ppo"), tuple(self.train_options().items()), self.device()
 
     def training(self):
         return self.train_proc is not None and self.train_proc.is_alive()
@@ -248,7 +252,7 @@ class App:
         workers = self.cfg.get("train_workers", 0) or None
         self.train_proc = ctx.Process(target=trainer.background,
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
-                                            self.device(), self.cfg.get("train_method", "ppo"), sim.MAX_STEPS))
+                                            self.device(), self.cfg.get("train_method", "ppo"), self.train_options()))
         self.train_proc.start()
         self.train_setup = self.wanted_setup()
         self.train_status = "Starting..."
@@ -986,7 +990,7 @@ class App:
                 cfg["train_method"] = keys[(keys.index(cfg.get("train_method", "ppo")) + 1) % len(keys)]
                 settings.save(cfg)
 
-            btns.append(Button((x0 + bw - 110, y, 110, 30), lambda: trainer.METHODS.get(cfg.get("train_method"), "PPO"),
+            btns.append(Button((x0 + bw - 200, y, 200, 30), lambda: METHOD_LABELS.get(cfg.get("train_method"), "PPO"),
                                next_method))
             y += 40
 
@@ -998,12 +1002,15 @@ class App:
 
             btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda: bump_flight(-1)))
             btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_flight(1)))
+            y += 40
+            btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["random_spawn"] else "Off",
+                               lambda: flip("random_spawn"), toggle=lambda: cfg["random_spawn"]))
             y += 100
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
                                    self.install_update))
-            y = WIN_H - 104
+            y = WIN_H - 84
             btns.append(Button((x0, y, bw // 2 - 4, 32), "Open error log", self.open_error_log))
             btns.append(Button((x0 + bw // 2 + 4, y, bw // 2 - 4, 32), "Copy error log", self.copy_error_log))
         return btns
@@ -1137,7 +1144,8 @@ class App:
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
-                          "Training CPU processes", "Train on", "Learning method", "Flight time limit"]:
+                          "Training CPU processes", "Train on", "Method", "Flight time limit",
+                          "Random start spots"]:
                 self.text(label, (x0, yy))
                 yy += 40
             self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
@@ -1147,14 +1155,15 @@ class App:
             self.text(f"{sim.MAX_STEPS * DT:.0f} s", (WIN_W - 110, TOP_H + 456), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
             for i, chunk in enumerate(self.wrap(gpu_line + " Training changes take effect when you leave Settings.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 486 + i * 18), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 526 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
-            for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 636 + i * 20), color=MUTED)
+            installable = self.update_info and not self.updating     # its button takes the first line's place
+            for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)[:1 if installable else 3]):
+                self.text(chunk, (x0, TOP_H + (676 if installable else 634) + i * 20), color=MUTED)
             for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
-                self.text(chunk, (x0, WIN_H - 64 + i * 18), color=MUTED)
+                self.text(chunk, (x0, WIN_H - 44 + i * 18), color=MUTED)
         for b in self.buttons:
             b.draw(scr, self.f_small, mouse)
 

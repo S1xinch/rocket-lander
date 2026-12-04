@@ -31,7 +31,7 @@ from .levels import LEVEL_NAMES, make_level, respawn
 from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
 from . import sim
-from .sim import ACT_DIM, DT, FLIGHT_STEPS, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
+from .sim import ACT_DIM, DT, FLIGHT_STEPS, G, N_RAYS, WORLDS, Level, Rocket, RouteMap, ray_distances, wind_at
 
 WINDOW = (1000, 820)      # starting window size, and the smallest the layout fits in
 WIN_W, WIN_H = WINDOW     # the window's real size right now; App.layout() keeps it current
@@ -175,17 +175,17 @@ class App:
         global WIN_W, WIN_H
         WIN_W, WIN_H = self.screen.get_size()
         avail_w, avail_h = WIN_W - PANEL_W - 30, WIN_H - TOP_H - 30
-        self.scale = min(avail_w / W, avail_h / H)
-        self.ox = 15 + (avail_w - W * self.scale) / 2
-        self.oy = TOP_H + 15 + (avail_h - H * self.scale) / 2
+        self.scale = min(avail_w / sim.W, avail_h / sim.H)
+        self.ox = 15 + (avail_w - sim.W * self.scale) / 2
+        self.oy = TOP_H + 15 + (avail_h - sim.H * self.scale) / 2
         self.stripes = self._make_stripes()
 
     # ------------------------------------------------------------ coords
     def w2s(self, x, y):
-        return (self.ox + x * self.scale, self.oy + (H - y) * self.scale)
+        return (self.ox + x * self.scale, self.oy + (sim.H - y) * self.scale)
 
     def s2w(self, px, py):
-        return ((px - self.ox) / self.scale, H - (py - self.oy) / self.scale)
+        return ((px - self.ox) / self.scale, sim.H - (py - self.oy) / self.scale)
 
     def world_rect(self, r):
         x0, y0 = self.w2s(r[0], r[3])
@@ -237,7 +237,8 @@ class App:
         return self.policy.meta if self.policy and not self.policy.meta.get("untrained") else {}
 
     def train_options(self):
-        return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False)}
+        return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False),
+                "map_size": self.cfg.get("map_size", 1.0)}
 
     def wanted_setup(self):
         return self.cfg.get("train_method", "ppo"), tuple(self.train_options().items()), self.device()
@@ -388,10 +389,13 @@ class App:
         for i in range(self.cfg["rockets"]):
             lv = make_level(n, np.random.default_rng(base))
             r2 = np.random.default_rng(base + i + 1)
-            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4), 2.5, W - 2.5)), float(r2.uniform(22, 27)))
+            m = sim.MAP     # bigger maps spread the rockets wider
+            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4) * m, 2.5, sim.W - 2.5)),
+                        float(r2.uniform(sim.H - 8, sim.H - 3)))
             lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
             if n == 1:
-                lv.spawn = (float(np.clip(lv.pad_x + r2.uniform(-3, 3), 2.5, W - 2.5)), float(r2.uniform(14, 20)))
+                lv.spawn = (float(np.clip(lv.pad_x + r2.uniform(-3, 3) * m, 2.5, sim.W - 2.5)),
+                            float(r2.uniform(14, 20) * m))
             if levels.RANDOM_SPAWN:         # show the starts training uses
                 respawn(lv, n, r2)
             if self._spawn_blocked(lv):
@@ -424,8 +428,8 @@ class App:
         for i in range(self.cfg["rockets"]):
             lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
             spawn_rng = np.random.default_rng(base_seed + i + 1)
-            lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4), 2.5, W - 2.5)),
-                        float(spawn_rng.uniform(22, 27)))
+            lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4) * sim.MAP, 2.5, sim.W - 2.5)),
+                        float(spawn_rng.uniform(sim.H - 8, sim.H - 3)))
             lv.spawn_v = (float(spawn_rng.uniform(-1.5, 1.5)), float(spawn_rng.uniform(-2, 0)))
             lv.spawn_angle = float(spawn_rng.uniform(-0.15, 0.15))
             if self._spawn_blocked(lv):
@@ -483,7 +487,7 @@ class App:
         for i in range(5):
             lv = make_level(self.replay_level_n, np.random.default_rng(self.replay_seed))
             r2 = np.random.default_rng(self.replay_seed + 1000 * self.replay_idx + i)
-            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3), 2.5, W - 2.5)), lv.spawn[1])
+            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3) * sim.MAP, 2.5, sim.W - 2.5)), lv.spawn[1])
             lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
             if self._spawn_blocked(lv):
                 continue
@@ -548,7 +552,7 @@ class App:
 
     def sandbox_mouse_down(self, pos, button):
         x, y = self.s2w(*pos)
-        if not (0 <= x <= W and 0 <= y <= H):
+        if not (0 <= x <= sim.W and 0 <= y <= sim.H):
             return
         lv = self.edit
         sx, sy = lv.spawn
@@ -576,14 +580,14 @@ class App:
         if not self.drag:
             return
         x, y = self.s2w(*pos)
-        x, y = min(max(x, 0), W), min(max(y, 0), H)
+        x, y = min(max(x, 0), sim.W), min(max(y, 0), sim.H)
         lv = self.edit
         kind = self.drag[0]
         if kind == "spawn":
-            lv.spawn = (min(max(x - self.drag[1], 1.5), W - 1.5), min(max(y - self.drag[2], 3), H - 2))
+            lv.spawn = (min(max(x - self.drag[1], 1.5), sim.W - 1.5), min(max(y - self.drag[2], 3), sim.H - 2))
         elif kind == "pad":
-            lv.pad_x = min(max(x - self.drag[1], lv.pad_w / 2), W - lv.pad_w / 2)
-            lv.pad_top = min(max(y - self.drag[2], 0.5), H - 4)
+            lv.pad_x = min(max(x - self.drag[1], lv.pad_w / 2), sim.W - lv.pad_w / 2)
+            lv.pad_top = min(max(y - self.drag[2], 0.5), sim.H - 4)
             self.level_changed()
         elif kind == "move":
             i, dx, dy = self.drag[1:]
@@ -609,7 +613,8 @@ class App:
             lv.obstacles = []
         elif kind == "gap":
             gx = float(self.rng.uniform(2, 14))
-            lv.obstacles = [(0.0, 14.0, gx, 14.5), (gx + 3.5, 14.0, W, 14.5)]
+            gx = gx * sim.MAP
+            lv.obstacles = [(0.0, 14.0, gx, 14.5), (gx + 3.5, 14.0, sim.W, 14.5)]
             lv.pad_top = min(lv.pad_top, 8.0)
         elif kind == "random":
             lv2 = make_level(11, self.rng)
@@ -725,32 +730,32 @@ class App:
 
     def draw_world(self):
         scr = self.screen
-        area = pygame.Rect(self.ox, self.oy, W * self.scale, H * self.scale)
+        area = pygame.Rect(self.ox, self.oy, sim.W * self.scale, sim.H * self.scale)
         view = pygame.Rect(0, area.top, WIN_W - PANEL_W, area.height)
         pygame.draw.rect(scr, OUTSIDE, view)     # wide screens: the backdrop carries on past the walls
         pygame.draw.rect(scr, BG, area)
         step = 2.5
         i0, i1 = math.floor(self.s2w(0, 0)[0] / step), math.ceil(self.s2w(view.right, 0)[0] / step)
         for i in range(i0, i1):
-            for j in range(int(H / step)):
+            for j in range(int(sim.H / step)):
                 if (i * 7 + j * 3) % 5 == 0:
-                    pygame.draw.rect(scr, GRID_DARK if 0 <= i < W / step else OUTSIDE_DARK, self.world_rect(
+                    pygame.draw.rect(scr, GRID_DARK if 0 <= i < sim.W / step else OUTSIDE_DARK, self.world_rect(
                         (i * step, j * step, (i + 1) * step, (j + 1) * step)).clip(view))
         for i in range(i0, i1 + 1):
             x, _ = self.w2s(i * step, 0)
             pygame.draw.line(scr, GRID_C, (x, area.top), (x, area.bottom))
-        for j in range(int(H / step) + 1):
+        for j in range(int(sim.H / step) + 1):
             _, y = self.w2s(0, j * step)
             pygame.draw.line(scr, GRID_C, (view.left, y), (view.right, y))
         # side posts
-        for x in (0, W):
+        for x in (0, sim.W):
             sx, _ = self.w2s(x, 0)
             pygame.draw.rect(scr, (150, 158, 170), (sx - 4 if x else sx, area.top, 4, area.height))
         lv = self.level
         live = next((f.rocket for f in self.flyers if not f.rocket.done), None)
         t = (live.steps if live else 0) * DT
         if lv.bob_amp:   # sea: water along the bottom and the barge's hull down into it
-            pygame.draw.rect(scr, (120, 165, 215), self.world_rect((0, 0, W, 0.5)))
+            pygame.draw.rect(scr, (120, 165, 215), self.world_rect((0, 0, sim.W, 0.5)))
             px0, py0, px1, _ = lv.pad_rect()
             if py0 > 0.5:
                 pygame.draw.rect(scr, (90, 96, 108), self.world_rect((px0 + 0.2, 0.3, px1 - 0.2, py0)))
@@ -775,13 +780,13 @@ class App:
         if lv.fuel and live:
             notes.append(f"Fuel {max(lv.fuel - live.fuel_used, 0) / lv.fuel * 100:.0f}%")
         if notes:
-            self.text("   ".join(notes), self.w2s(W - 0.4, 0.6), color=MUTED, anchor="bottomright")
+            self.text("   ".join(notes), self.w2s(sim.W - 0.4, 0.6), color=MUTED, anchor="bottomright")
 
     def draw_wind(self, wind):
         t = pygame.time.get_ticks() / 1000
         for k in range(10):
-            y = H * (0.15 + 0.08 * k)
-            x = (k * 3.7 + t * wind * 2) % W
+            y = sim.H * (0.15 + 0.08 * k)
+            x = (k * 3.7 + t * wind * 2) % sim.W
             a = self.w2s(x, y)
             b = self.w2s(x - math.copysign(1.5, wind), y)
             pygame.draw.line(self.screen, (140, 170, 220), a, b, 2)
@@ -854,9 +859,9 @@ class App:
         return rect
 
     def draw_counter(self, big, small, title):
-        x, y = self.w2s(0.6, H - 0.6)
+        x, y = self.w2s(0.6, sim.H - 0.6)
         if title:
-            self.text(title, (self.w2s(W / 2, 0)[0], y + 4), self.f_med, INK, "midtop")
+            self.text(title, (self.w2s(sim.W / 2, 0)[0], y + 4), self.f_med, INK, "midtop")
             y += 30
         self.text(big, (x, y), self.f_huge)
         self.text(small, (x + 2, y + 48), self.f_small, GREEN)
@@ -1008,6 +1013,18 @@ class App:
             y += 40
             btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["random_spawn"] else "Off",
                                lambda: (flip("random_spawn"), trainer.apply_options(self.train_options())), toggle=lambda: cfg["random_spawn"]))
+            y += 40
+
+            def bump_map(d):
+                sizes = sim.MAP_SIZES
+                i = sizes.index(sim.MAP) if sim.MAP in sizes else 0
+                cfg["map_size"] = sizes[min(max(i + d, 0), len(sizes) - 1)]
+                settings.save(cfg)
+                trainer.apply_options(self.train_options())
+                self.layout()      # zoom the view out (or in) to fit the new world
+
+            btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda: bump_map(-1)))
+            btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_map(1)))
             y += 100
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:
@@ -1148,23 +1165,24 @@ class App:
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
                           "Training CPU processes", "Train on", "Method", "Flight time limit",
-                          "Random start spots"]:
+                          "Random start spots", "Map size"]:
                 self.text(label, (x0, yy))
                 yy += 40
             self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
             self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 296), anchor="topright")
             tw = self.cfg.get("train_workers", 0)
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
-            self.text(f"{sim.MAX_STEPS * DT:.0f} s", (WIN_W - 110, TOP_H + 456), anchor="topright")
+            self.text(f"{sim.flight_steps() * DT:.0f} s", (WIN_W - 110, TOP_H + 456), anchor="topright")
+            self.text(f"{sim.W:.0f} x {sim.H:.0f} m", (WIN_W - 110, TOP_H + 536), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
             for i, chunk in enumerate(self.wrap(gpu_line + " Training changes take effect when you leave Settings.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 526 + i * 18), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 566 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             installable = self.update_info and not self.updating     # its button takes the first line's place
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)[:1 if installable else 3]):
-                self.text(chunk, (x0, TOP_H + (676 if installable else 634) + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + (716 if installable else 674) + i * 20), color=MUTED)
             for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
                 self.text(chunk, (x0, WIN_H - 44 + i * 18), color=MUTED)
         for b in self.buttons:

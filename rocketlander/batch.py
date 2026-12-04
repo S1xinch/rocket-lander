@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import sim as _sim
 from .backend import to_host
 from .sim import (ANG_DAMP, BODY_PTS, BOUNDS, DT, FUEL_BONUS, GRID, H, K_OBS, LAND_HEIGHT, LEG_TIPS,
-                  MAX_GIMBAL, MAX_SPIN_ACCEL, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_STEPS, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
+                  MAX_GIMBAL, MAX_SPIN_ACCEL, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, W, Level,
                   RouteMap, bob_at, wind_at)
 
@@ -279,7 +280,7 @@ class BatchSim:
             self.y[landed] = self.pad_top[landed] + self.pad_dy[landed] + LAND_HEIGHT
             self.vx[landed] = self.vy[landed] = self.w[landed] = self.a[landed] = 0.0
         reward[crashed] -= 80.0
-        timeout = ~touched & (self.steps >= MAX_STEPS)
+        timeout = ~touched & (self.steps >= _sim.MAX_STEPS)
         result[timeout] = TIMEOUT
         reward[timeout] -= 80.0
 

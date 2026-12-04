@@ -29,7 +29,8 @@ from .brainview import EDGES_PER_LAYER, BrainView
 from .levels import LEVEL_NAMES, make_level
 from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
-from .sim import ACT_DIM, DT, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
+from . import sim
+from .sim import ACT_DIM, DT, FLIGHT_STEPS, G, H, N_RAYS, WORLDS, W, Level, Rocket, RouteMap, ray_distances, wind_at
 
 WINDOW = (1000, 820)      # starting window size, and the smallest the layout fits in
 WIN_W, WIN_H = WINDOW     # the window's real size right now; App.layout() keeps it current
@@ -108,6 +109,7 @@ class App:
         except (pygame.error, FileNotFoundError):
             pass
         self.cfg = settings.load()
+        sim.set_max_steps(self.cfg.get("max_steps", sim.MAX_STEPS))
         self.selftest = selftest
         self.open_window()
         self.clock = pygame.time.Clock()
@@ -122,7 +124,7 @@ class App:
         self.policy = None
         self.reload_brain()
         self.train_proc = None
-        self.train_method = None     # the method the running trainer uses
+        self.train_setup = None      # (method, flight time, device) the running trainer uses
         self.train_cmd = None
         self.train_out = None
         self.train_status = "Not training" if brain_ok else "This version's rocket sees differently, so your old brain was moved aside. Training starts fresh."
@@ -204,8 +206,8 @@ class App:
         if self.screen_name in ("train", "brain") and key not in ("train", "brain"):
             self.reload_brain()
         if self.screen_name == "settings" and key != "settings" and self.training() \
-                and self.train_method != self.cfg.get("train_method", "ppo"):
-            self.stop_training(wait=True)    # the learning method changed: switch now, not next time
+                and self.train_setup != self.wanted_setup():
+            self.stop_training(wait=True)    # a training setting changed: switch now, not next time
             self.start_training()
         self.screen_name = key
         self.drag = None
@@ -232,6 +234,9 @@ class App:
     def brain_meta(self):
         return self.policy.meta if self.policy and not self.policy.meta.get("untrained") else {}
 
+    def wanted_setup(self):
+        return self.cfg.get("train_method", "ppo"), sim.MAX_STEPS, self.device()
+
     def training(self):
         return self.train_proc is not None and self.train_proc.is_alive()
 
@@ -243,9 +248,9 @@ class App:
         workers = self.cfg.get("train_workers", 0) or None
         self.train_proc = ctx.Process(target=trainer.background,
                                       args=(self.brain, self.train_cmd, self.train_out, workers,
-                                            self.device(), self.cfg.get("train_method", "ppo")))
+                                            self.device(), self.cfg.get("train_method", "ppo"), sim.MAX_STEPS))
         self.train_proc.start()
-        self.train_method = self.cfg.get("train_method", "ppo")
+        self.train_setup = self.wanted_setup()
         self.train_status = "Starting..."
 
     def device(self):
@@ -983,7 +988,17 @@ class App:
 
             btns.append(Button((x0 + bw - 110, y, 110, 30), lambda: trainer.METHODS.get(cfg.get("train_method"), "PPO"),
                                next_method))
-            y += 80
+            y += 40
+
+            def bump_flight(d):
+                i = FLIGHT_STEPS.index(sim.MAX_STEPS) if sim.MAX_STEPS in FLIGHT_STEPS else 1
+                cfg["max_steps"] = FLIGHT_STEPS[min(max(i + d, 0), len(FLIGHT_STEPS) - 1)]
+                sim.set_max_steps(cfg["max_steps"])
+                settings.save(cfg)
+
+            btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda: bump_flight(-1)))
+            btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_flight(1)))
+            y += 100
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
@@ -1122,21 +1137,22 @@ class App:
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
-                          "Training CPU processes", "Train on", "Learning method"]:
+                          "Training CPU processes", "Train on", "Learning method", "Flight time limit"]:
                 self.text(label, (x0, yy))
                 yy += 40
             self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 256), anchor="topright")
             self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 296), anchor="topright")
             tw = self.cfg.get("train_workers", 0)
             self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 336), anchor="topright")
+            self.text(f"{sim.MAX_STEPS * DT:.0f} s", (WIN_W - 110, TOP_H + 456), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
-            for i, chunk in enumerate(self.wrap(gpu_line + " The device changes next time training starts. A new learning method takes over when you leave Settings.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 446 + i * 18), color=MUTED)
+            for i, chunk in enumerate(self.wrap(gpu_line + " Training changes take effect when you leave Settings.", PANEL_W - 32)):
+                self.text(chunk, (x0, TOP_H + 486 + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 600 + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 636 + i * 20), color=MUTED)
             for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
                 self.text(chunk, (x0, WIN_H - 64 + i * 18), color=MUTED)
         for b in self.buttons:

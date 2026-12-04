@@ -5,7 +5,7 @@ import pytest
 
 from rocketlander import sim as _sim
 from rocketlander.batch import RESULT_NAMES, BatchSim
-from rocketlander.levels import LEVEL_NAMES, make_level
+from rocketlander.levels import LEVEL_NAMES, make_level, set_engine_failures
 from rocketlander.sim import G, MAX_THRUST, Level, Rocket
 
 
@@ -21,12 +21,22 @@ def test_batch_matches_single_rocket_step_for_step(map_size):
     """Same levels and actions through both simulators must give the same sensors, rewards and endings."""
     rng = np.random.default_rng(0)
     levels = [make_level(n, rng) for n in LEVEL_NAMES for _ in range(4)]
+    set_engine_failures(True)
+    try:
+        levels += [make_level(n, rng) for n in LEVEL_NAMES for _ in range(2)]
+    finally:
+        set_engine_failures(False)
+    assert any(lv.fail_for for lv in levels) and any(lv.checkpoint for lv in levels)
     n_random = len(levels)
     hover = Level(pad_x=15.0, spawn=(5.0, 20.0))                      # holds still until time runs out
     touchdown = Level(pad_x=10.0, pad_top=2.0, pad_w=4.0, spawn=(10.0, 3.3), spawn_v=(0.0, -0.5))
     moving_touchdown = Level(pad_x=10.0, pad_top=2.0, pad_w=4.0, pad_vx=0.4, spawn=(10.0, 3.3),
                              spawn_v=(0.4, -0.5))
-    levels += [hover, touchdown, moving_touchdown]
+    via_checkpoint = Level(pad_x=10.0, pad_top=2.0, pad_w=4.0, spawn=(10.0, 3.3), spawn_v=(0.0, -0.5),
+                           checkpoint=(10.0, 4.5))                  # ticks it off at once, then lands
+    too_early = Level(pad_x=10.0, pad_top=2.0, pad_w=4.0, spawn=(10.0, 3.3), spawn_v=(0.0, -0.5),
+                      checkpoint=(10.0, 25.0))                      # touches down before the checkpoint
+    levels += [hover, touchdown, moving_touchdown, via_checkpoint, too_early]
     singles = [Rocket(copy.deepcopy(lv)) for lv in levels]
     sim = BatchSim(len(levels))
     for i, lv in enumerate(levels):
@@ -55,6 +65,18 @@ def test_batch_matches_single_rocket_step_for_step(map_size):
             break
     assert done.all()
     assert endings == {"crashed", "timeout", "landed"}
+    assert singles[-2].result == "landed" and singles[-1].result == "crashed"
+
+
+def test_engine_failure_cuts_the_main_engine_for_its_window():
+    lv = Level(spawn=(10.0, 20.0), fail_at=0.5, fail_for=0.5, fail_part=1)
+    r = Rocket(lv)
+    thrust = []
+    for _ in range(40):
+        r.step([1.0, 0.0, 0.0])
+        thrust.append(r.throttle)
+    assert thrust[10] == 1.0 and thrust[20] == 0.0 and thrust[35] == 1.0     # out from 0.5 s to 1 s
+    assert r.observe()[-3] == 0.0
 
 
 def test_flight_time_limit_can_change(monkeypatch):

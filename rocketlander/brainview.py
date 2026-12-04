@@ -9,12 +9,13 @@ from .sim import K_OBS, N_RAYS
 
 INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "Spin",
                 "Position across", "Height", "Wind",
-                "Pad: distance across", "Pad: distance down", "Pad speed", "Pad width",
+                "Target: distance across", "Target: distance down", "Pad speed", "Pad width",
                 "Speed compared to pad", "Route arrow across", "Route arrow up/down", "Route distance",
                 "Wind changing", "Gravity", "Fuel left", "Pad speed up/down"]
                + [f"Distance sensor {int(i * 360 / N_RAYS)}°" for i in range(N_RAYS)]
                + [f"Block {k + 1}: {f}" for k in range(K_OBS)
-                  for f in ("distance across", "distance up/down", "width", "height")])
+                  for f in ("distance across", "distance up/down", "width", "height")]
+               + ["Main engine out", "Side thrusters out", "Checkpoint to go"])
 OUTPUT_NAMES = ["Throttle", "Engine angle", "Side thrusters"]
 EDGES_PER_LAYER = 260
 GRAPH_H = 200             # height of the graph strip under the diagram

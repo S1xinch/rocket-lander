@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .sim import WORLDS, W, Level
+from . import sim
+from .sim import WORLDS, Level
 
 LEVEL_NAMES = {
     1: "Easy Pad",
@@ -48,27 +49,41 @@ def _sea(rng, lv):
     lv.pad_vx = float(rng.choice([-1, 1]) * rng.uniform(0.1, 0.5))
 
 
-def _spawn(rng, lv, x_range=(2.5, W - 2.5), y_range=(23.0, 27.0)):
+def _spawn(rng, lv, x_range=None, y_range=None):
+    """Start somewhere along the top of the map (or in the given ranges)."""
+    x_range = x_range or (2.5, sim.W - 2.5)
+    y_range = y_range or (sim.H - 7.0, sim.H - 3.0)
     lv.spawn = (float(rng.uniform(*x_range)), float(rng.uniform(*y_range)))
     lv.spawn_v = (float(rng.uniform(-1.5, 1.5)), float(rng.uniform(-2.0, 0.0)))
     lv.spawn_angle = float(rng.uniform(-0.15, 0.15))
 
 
-def _pad(rng, lv, width, y_range=(1.0, 8.0)):
+def _near_pad(rng, lv):
+    """Level 1: start above the pad (spread wider and higher on bigger maps)."""
+    m = sim.MAP
+    _spawn(rng, lv, (lv.pad_x - 3 * m, lv.pad_x + 3 * m), (14.0 * m, 20.0 * m))
+    lv.spawn = (float(np.clip(lv.spawn[0], 2.5, sim.W - 2.5)), lv.spawn[1])
+
+
+def _pad(rng, lv, width, y_range=None):
     lv.pad_w = float(width)
-    lv.pad_x = float(rng.uniform(1.0 + width / 2, W - 1.0 - width / 2))
+    lv.pad_x = float(rng.uniform(1.0 + width / 2, sim.W - 1.0 - width / 2))
+    y_range = y_range or (1.0, 8.0 * sim.MAP)
     lv.pad_top = float(rng.uniform(*y_range))
 
 
 def _blocks(rng, lv, n):
-    """Random blocks in the middle band that never cover the pad or the spawn."""
+    """Random blocks in the middle band that never cover the pad or the spawn. Bigger maps get more of
+    them (same number per square metre), so long flights have just as much to steer around."""
     px0, py0, px1, py1 = lv.pad_rect()
+    area = sim.MAP ** 2
+    n = round(n * area)
     tries = 0
-    while len(lv.obstacles) < n and tries < 50:
+    while len(lv.obstacles) < n and tries < 50 * area:
         tries += 1
         w, h = rng.uniform(1.5, 6.0), rng.uniform(0.8, 3.0)
-        x0 = rng.uniform(0, W - w)
-        y0 = rng.uniform(lv.pad_top + 3.0, max(lv.pad_top + 3.5, 17.0))
+        x0 = rng.uniform(0, sim.W - w)
+        y0 = rng.uniform(lv.pad_top + 3.0, max(lv.pad_top + 3.5, 17.0 * sim.MAP))
         r = (float(x0), float(y0), float(x0 + w), float(y0 + h))
         sx, sy = lv.spawn
         if r[0] - 2.0 < sx < r[2] + 2.0 and r[1] - 4.0 < sy < r[3] + 4.0:
@@ -80,10 +95,10 @@ def _blocks(rng, lv, n):
 
 def _gap(rng, lv):
     """A full-width barrier with one hole in it, pad underneath (like the video)."""
-    gy = float(rng.uniform(12.0, 17.0))
+    gy = float(rng.uniform(12.0, 17.0) * sim.MAP)
     gw = float(rng.uniform(2.8, 4.5))
-    gx = float(rng.uniform(1.5, W - 1.5 - gw))
-    lv.obstacles += [(0.0, gy, gx, gy + 0.5), (gx + gw, gy, W, gy + 0.5)]
+    gx = float(rng.uniform(1.5, sim.W - 1.5 - gw))
+    lv.obstacles += [(0.0, gy, gx, gy + 0.5), (gx + gw, gy, sim.W, gy + 0.5)]
     _pad(rng, lv, rng.uniform(2.0, 3.5), y_range=(1.0, gy - 5.0))
     return gy
 
@@ -109,13 +124,12 @@ def respawn(lv: Level, n: int, rng: np.random.Generator):
     """New start position and speed on an existing layout, clear of its blocks."""
     if RANDOM_SPAWN:
         for _ in range(50):
-            _spawn(rng, lv, y_range=(6.0, 27.0))
+            _spawn(rng, lv, y_range=(6.0, sim.H - 3.0))
             if _clear(lv, *lv.spawn):
                 return lv
     for _ in range(20):
         if n == 1:
-            _spawn(rng, lv, (lv.pad_x - 3, lv.pad_x + 3), (14.0, 20.0))
-            lv.spawn = (float(np.clip(lv.spawn[0], 2.5, W - 2.5)), lv.spawn[1])
+            _near_pad(rng, lv)
         else:
             _spawn(rng, lv)
         sx, sy = lv.spawn
@@ -128,8 +142,7 @@ def make_level(n: int, rng: np.random.Generator) -> Level:
     lv = Level(name=LEVEL_NAMES.get(n, "?"))
     if n == 1:
         _pad(rng, lv, 4.0, (1.0, 4.0))
-        _spawn(rng, lv, (lv.pad_x - 3, lv.pad_x + 3), (14.0, 20.0))
-        lv.spawn = (float(np.clip(lv.spawn[0], 2.5, W - 2.5)), lv.spawn[1])
+        _near_pad(rng, lv)
     elif n in (2, 3, 4):
         _pad(rng, lv, 3.5 if n != 3 else rng.uniform(1.6, 2.2))
         _spawn(rng, lv)

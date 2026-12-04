@@ -5,6 +5,7 @@
     python train.py --workers 6         # number of CPU processes flying rockets
     python train.py --reset             # start again from an untrained rocket
     python train.py --method sac        # learning method: ppo (default), es (evolution strategies) or sac
+    python train.py --map-size 2        # bigger world with more blocks: 1, 1.5, 2 or 3 times 20 x 30 m
 
 Stop any time with Ctrl+C; progress is saved and picks up where it left off.
 """
@@ -26,6 +27,7 @@ def main():
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--device", choices=["cpu", "gpu"], default="cpu", help="gpu = NVIDIA GPU via CuPy")
     ap.add_argument("--method", choices=["ppo", "es", "sac"], default="ppo")
+    ap.add_argument("--map-size", type=float, choices=[1.0, 1.5, 2.0, 3.0], default=1.0)
     ap.add_argument("--gpu-check", action="store_true", help="check the GPU simulator matches the CPU one, then exit")
     args = ap.parse_args()
     if args.gpu_check:
@@ -33,7 +35,8 @@ def main():
         raise SystemExit(0 if gpucheck.run() else 1)
     if args.reset:
         reset_brain(args.brain)
-    tr = Trainer(args.brain, n_workers=args.workers, device=args.device, method=args.method)
+    tr = Trainer(args.brain, n_workers=args.workers, device=args.device, method=args.method,
+                 options={"map_size": args.map_size})
     try:
         tr.start_workers()
     except RuntimeError as e:

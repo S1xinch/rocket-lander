@@ -181,8 +181,9 @@ class Trainer:
         elif self.method == "sac":
             setup = SAC_SETUP[device]
             self.sac = SAC(self.agent, rng, setup["memory"], setup["batch"], setup["updates"], seed=self.seed)
-            if os.path.exists(self.sac_path()) and not self.sac.load(self.sac_path()):
-                log("SAC's critics didn't fit this brain's size, so they start fresh.")
+            why = self.sac.load(self.sac_path()) if os.path.exists(self.sac_path()) else ""
+            if why:
+                log(f"SAC's saved critics couldn't be used ({why}), so they start fresh. The brain itself is kept.")
         self.learner = None       # on an Apple Silicon Mac the learning maths runs on its GPU with MLX
         if device == "cpu" and mlx and self.method == "ppo":
             ok, why = mlxlearn.available()

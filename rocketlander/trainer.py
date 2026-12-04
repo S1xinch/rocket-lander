@@ -39,8 +39,9 @@ METHODS = {"ppo": "PPO", "es": "Evolution", "sac": "SAC"}
 # steps per round, samples per learning step and replay memory size.
 ES_ENVS = {"cpu": 256, "gpu": 4096}
 ES_FLOATS = 150_000_000   # ES keeps a nudged brain copy per rocket; fewer rockets for big brains so it fits in memory
-SAC_SETUP = {"cpu": dict(envs=64, steps=32, updates=32, batch=512, memory=300_000),
-             "gpu": dict(envs=2048, steps=8, updates=64, batch=4096, memory=1_000_000)}
+# Both reuse each remembered step about 64 times; fewer learning steps than that only taught it to hover.
+SAC_SETUP = {"cpu": dict(envs=16, steps=32, updates=128, batch=256, memory=300_000),
+             "gpu": dict(envs=2048, steps=8, updates=256, batch=4096, memory=1_000_000)}
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000

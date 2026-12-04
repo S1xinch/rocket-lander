@@ -391,7 +391,7 @@ class App:
             r2 = np.random.default_rng(base + i + 1)
             if lv.checkpoint:       # the Moon Mission launches every rocket off the pad
                 respawn(lv, n, r2)
-                self.flyers.append(Flyer(lv, self.policy, route))
+                self.flyers.append(Flyer(lv, self.policy))   # own route map: it switches to the pad after the ring
                 continue
             m = sim.MAP     # bigger maps spread the rockets wider
             lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4) * m, 2.5, sim.W - 2.5)),
@@ -434,7 +434,7 @@ class App:
             spawn_rng = np.random.default_rng(base_seed + i + 1)
             if lv.checkpoint:
                 respawn(lv, self.watch_level_n, spawn_rng)
-                self.flyers.append(Flyer(lv, self.policy, route))
+                self.flyers.append(Flyer(lv, self.policy))   # own route map: it switches to the pad after the ring
                 continue
             lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4) * sim.MAP, 2.5, sim.W - 2.5)),
                         float(spawn_rng.uniform(sim.H - 8, sim.H - 3)))
@@ -497,7 +497,7 @@ class App:
             r2 = np.random.default_rng(self.replay_seed + 1000 * self.replay_idx + i)
             if lv.checkpoint:
                 respawn(lv, self.replay_level_n, r2)
-                self.flyers.append(Flyer(lv, pol, route))
+                self.flyers.append(Flyer(lv, pol))   # own route map: it switches to the pad after the ring
                 continue
             lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3) * sim.MAP, 2.5, sim.W - 2.5)), lv.spawn[1])
             lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))

@@ -129,6 +129,7 @@ def test_failed_swap_puts_everything_back(tmp_path, monkeypatch):
             raise PermissionError("in use")
         return real_move(src, dst)
     monkeypatch.setattr(updater.shutil, "move", move)
+    monkeypatch.setattr(updater, "LOCK_WAIT", 0.3)
     with pytest.raises(PermissionError):
         updater.swap_in(new, app, removed=["_internal/a.pyd"])
     got = {f: open(os.path.join(dp, f), "rb").read() for dp, _, fs in os.walk(app) for f in fs}
@@ -246,3 +247,19 @@ def test_newest_release_picks_highest_version_not_githubs_latest():
             {"tag_name": "v0.9.1", "prerelease": True}, {"tag_name": "v0.8.0"}]
     assert newest_release(rels)["tag_name"] == "v0.8.1.1"
     assert newest_release([]) == {}
+
+
+def test_swap_waits_for_a_virus_scan_to_let_go(tmp_path, monkeypatch):
+    app = make_app(str(tmp_path / "app"), "RocketLander.exe", {"_internal/a.pyd": b"a1"})
+    new = make_app(str(tmp_path / "new"), "RocketLander.exe", {"RocketLander.exe": b"exe2", "_internal/a.pyd": b"a2"})
+    real_move, busy = updater.shutil.move, [3]
+
+    def move(src, dst):
+        if dst.endswith("a.pyd") and busy[0]:
+            busy[0] -= 1
+            raise PermissionError(32, "being used by another process")
+        return real_move(src, dst)
+    monkeypatch.setattr(updater.shutil, "move", move)
+    updater.swap_in(new, app)
+    assert open(os.path.join(app, "_internal", "a.pyd"), "rb").read() == b"a2"
+    assert open(os.path.join(app, "RocketLander.exe"), "rb").read() == b"exe2"

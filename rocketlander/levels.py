@@ -107,7 +107,7 @@ def _clear(lv, sx, sy):
 
 def respawn(lv: Level, n: int, rng: np.random.Generator):
     """New start position and speed on an existing layout, clear of its blocks."""
-    if RANDOM_SPAWN and n > 1:        # level 1 stays the easy first lesson
+    if RANDOM_SPAWN:
         for _ in range(50):
             _spawn(rng, lv, y_range=(6.0, 27.0))
             if _clear(lv, *lv.spawn):

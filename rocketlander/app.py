@@ -26,7 +26,8 @@ from . import __version__, evolver, settings, trainer, updater
 from .backend import gpu_status
 from .creatureview import CreatureScreen
 from .brainview import EDGES_PER_LAYER, BrainView
-from .levels import LEVEL_NAMES, make_level
+from . import levels
+from .levels import LEVEL_NAMES, make_level, respawn
 from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
 from . import sim
@@ -391,6 +392,8 @@ class App:
             lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
             if n == 1:
                 lv.spawn = (float(np.clip(lv.pad_x + r2.uniform(-3, 3), 2.5, W - 2.5)), float(r2.uniform(14, 20)))
+            if levels.RANDOM_SPAWN:         # show the starts training uses
+                respawn(lv, n, r2)
             if self._spawn_blocked(lv):
                 continue
             self.flyers.append(Flyer(lv, self.policy, route if not lv.pad_vx else None))
@@ -1004,7 +1007,7 @@ class App:
             btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_flight(1)))
             y += 40
             btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["random_spawn"] else "Off",
-                               lambda: flip("random_spawn"), toggle=lambda: cfg["random_spawn"]))
+                               lambda: (flip("random_spawn"), trainer.apply_options(self.train_options())), toggle=lambda: cfg["random_spawn"]))
             y += 100
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:

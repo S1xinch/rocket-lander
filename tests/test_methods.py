@@ -5,7 +5,7 @@ import numpy as np
 from rocketlander import es, trainer
 from rocketlander.levels import make_level
 from rocketlander.ppo import MLP, Agent
-from rocketlander.sim import ACT_DIM, OBS_DIM, Level, Rocket
+from rocketlander.sim import ACT_DIM, NEW_INPUTS, OBS_DIM, Level, Rocket
 
 
 def test_side_thrusters_push_sideways_and_turn_the_nose():
@@ -33,6 +33,22 @@ def test_old_two_output_brain_gets_side_thrusters_switched_off(tmp_path):
     assert out.shape[1] == ACT_DIM and np.allclose(out[:, :2], before) and not out[:, 2].any()
     assert tr.agent.log_std[2] == -0.5 and tr.agent.opt.t == old.opt.t
     assert not trainer.add_side_thrusters(str(tmp_path))      # only once
+
+
+def test_brain_from_before_new_inputs_flies_the_same(tmp_path):
+    old = Agent(OBS_DIM - NEW_INPUTS, ACT_DIM, seed=4)
+    np.savez(tmp_path / "state.npz", **old.state())
+    old.export_policy(str(tmp_path / "policy.npz"))
+    os.makedirs(tmp_path / "checkpoints")
+    old.export_policy(str(tmp_path / "checkpoints" / "a.npz"))
+    (tmp_path / "progress.json").write_text('{"timesteps": 5}')
+    obs = np.random.default_rng(1).normal(0, 1, (50, OBS_DIM)).astype(np.float32)
+    before = old.actor.forward(obs[:, :-NEW_INPUTS])[0]
+    assert trainer.check_brain(str(tmp_path))
+    tr = trainer.Trainer(str(tmp_path), n_workers=1, log=lambda *_: None)
+    assert np.allclose(tr.agent.actor.forward(obs)[0], before)
+    assert np.load(tmp_path / "checkpoints" / "a.npz")["w0"].shape[0] == OBS_DIM
+    assert not trainer.add_inputs(str(tmp_path))      # only once
 
 
 def test_mlp_input_gradient_matches_numbers():
@@ -91,7 +107,7 @@ def test_sac_critics_that_dont_fit_say_why(tmp_path):
     small = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
     small.save(str(tmp_path / "sac.npz"))
     big = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(32,), seed=1), np.random.default_rng(0), 10, 4, 1)
-    assert "(55, 16)" in big.load(str(tmp_path / "sac.npz"))
+    assert f"({OBS_DIM + ACT_DIM}, 16)" in big.load(str(tmp_path / "sac.npz"))
     assert small.load(str(tmp_path / "sac.npz")) == ""
     (tmp_path / "bad.npz").write_bytes(b"not a zip")
     assert small.load(str(tmp_path / "bad.npz"))

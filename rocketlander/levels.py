@@ -18,6 +18,7 @@ LEVEL_NAMES = {
     9: "Low Fuel",
     10: "Sea Landing",
     11: "Everything",
+    12: "Moon Mission",
 }
 
 
@@ -103,6 +104,41 @@ def _gap(rng, lv):
     return gy
 
 
+def _mission(rng, lv):
+    """Level 12: lift off from a pad on Earth, fly over the top of the Moon, come back down and land on it."""
+    m = sim.MAP
+    _pad(rng, lv, 3.5, (1.0, 3.0))
+    mw, mh = 4.0 * m, 3.0 * m
+    mx, my = float(rng.uniform(0.35, 0.65) * sim.W), float(rng.uniform(0.55, 0.62) * sim.H)
+    lv.moon = (mx - mw / 2, my, mx + mw / 2, my + mh)
+    lv.obstacles.append(lv.moon)
+    lv.checkpoint = (mx, my + mh + 3.5)        # far enough above that a rocket ticking it off clears the Moon
+    lv.time_mult = 2.0                         # there and back takes about twice as long as one landing
+    lv.spawn = (lv.pad_x, lv.pad_top + sim.LAND_HEIGHT + 0.05)   # on the pad, engine lit, already climbing
+    lv.spawn_v = (0.0, 3.0)
+    if rng.random() < 0.5:
+        _wind(rng, lv, 1.5)
+
+
+FAILURES = False          # Settings option: engines cut out for a moment mid-flight (always on in the Moon Mission)
+
+
+def set_engine_failures(on):
+    global FAILURES
+    FAILURES = bool(on)
+
+
+def _failure(rng, lv):
+    """Most flights get one failure: the main engine cuts out briefly, or the side thrusters for longer."""
+    lv.fail_for = 0.0
+    if not (FAILURES or lv.checkpoint) or rng.random() < 0.25:
+        return
+    lv.fail_part = int(rng.integers(1, 3))
+    lv.fail_for = float(rng.uniform(0.4, 1.0) if lv.fail_part == 1 else rng.uniform(1.0, 2.5))
+    latest = sim.flight_steps() * lv.time_mult * sim.DT * 0.6
+    lv.fail_at = float(rng.uniform(1.0, max(1.5, latest)))
+
+
 RANDOM_SPAWN = False      # Settings option: start anywhere clear on the map, not just along the top
 SPAWN_CLEAR = 2.5         # metres kept between a random start and any block
 
@@ -121,7 +157,10 @@ def _clear(lv, sx, sy):
 
 
 def respawn(lv: Level, n: int, rng: np.random.Generator):
-    """New start position and speed on an existing layout, clear of its blocks."""
+    """New start position and speed on an existing layout, clear of its blocks (and a new engine failure)."""
+    _failure(rng, lv)
+    if lv.checkpoint:
+        return lv              # the mission always starts on the pad
     if RANDOM_SPAWN:
         for _ in range(50):
             _spawn(rng, lv, y_range=(6.0, sim.H - 3.0))
@@ -140,7 +179,15 @@ def respawn(lv: Level, n: int, rng: np.random.Generator):
 
 def make_level(n: int, rng: np.random.Generator) -> Level:
     lv = Level(name=LEVEL_NAMES.get(n, "?"))
-    if n == 1:
+    _make(n, lv, rng)
+    _failure(rng, lv)
+    return lv
+
+
+def _make(n, lv, rng):
+    if n == 12:
+        _mission(rng, lv)
+    elif n == 1:
         _pad(rng, lv, 4.0, (1.0, 4.0))
         _near_pad(rng, lv)
     elif n in (2, 3, 4):
@@ -192,4 +239,3 @@ def make_level(n: int, rng: np.random.Generator) -> Level:
             _world(rng, lv)
         if rng.random() < 0.4:
             _fuel(rng, lv)
-    return lv

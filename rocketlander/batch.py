@@ -10,7 +10,7 @@ import numpy as np
 from . import sim as _sim
 from .backend import to_host
 from .sim import (ANG_DAMP, BODY_PTS, CP_BONUS, CP_RADIUS, DT, FUEL_BONUS, GRID, K_OBS, LAND_HEIGHT, LEG_TIPS,
-                  MAX_GIMBAL, MAX_SPIN_ACCEL, PATH_COST, PATH_SLACK, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
+                  MAX_GIMBAL, MAX_SPIN_ACCEL, PATH_COST, PATH_SLACK, SMOOTH_COST, SPIN_COST, RCS_ACCEL, RCS_FUEL, RCS_SPIN, MAX_THRUST, N_RAYS, OBS_DIM, PAD_THICK,
                   RAY_MAX, SAFE_ANGLE, SAFE_SPIN, SAFE_VX, SAFE_VY, SOFT_BONUS, SUBSTEPS, Level,
                   RouteMap, bob_at, engine_out, wind_at)
 
@@ -44,7 +44,7 @@ class BatchSim:
         self.RAY_IX, self.RAY_IY = xp.asarray(RAY_IX), xp.asarray(RAY_IY)
         z = lambda: xp.zeros(n)
         self.x, self.y, self.vx, self.vy, self.a, self.w = z(), z(), z(), z(), z(), z()
-        self.thr, self.gim, self.phi, self.route_d = z(), z(), z(), z()
+        self.thr, self.gim, self.rcs, self.phi, self.route_d = z(), z(), z(), z(), z()
         for name in LEVEL_FIELDS:
             setattr(self, name, z())
         self.pad_lo, self.pad_hi, self.pad_dy, self.fuel_used = z(), z(), z(), z()
@@ -134,6 +134,7 @@ class BatchSim:
         self.w[I] = 0.0
         self.thr[I] = 0.0
         self.gim[I] = 0.0
+        self.rcs[I] = 0.0
         self.steps[I] = 0
         self._routes(idxs)
         phi, d = self.potential()
@@ -215,7 +216,8 @@ class BatchSim:
         thr = xp.where(limited, xp.minimum(thr, left / DT), thr)
         rcs = xp.where(limited & (left - thr * DT <= 0), 0.0, rcs)
         self.fuel_used += (thr + RCS_FUEL * xp.abs(rcs)) * DT
-        self.thr, self.gim = thr, gim
+        jerk = xp.abs(thr - self.thr) + xp.abs(gim - self.gim) / MAX_GIMBAL + xp.abs(rcs - self.rcs)
+        self.thr, self.gim, self.rcs = thr, gim, rcs
         wind = wind_at(self, self.time(), xp)[0]
         h = DT / SUBSTEPS
         spin = -thr * xp.sin(gim) / xp.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - rcs * RCS_SPIN
@@ -257,7 +259,7 @@ class BatchSim:
 
         self.pad_dy = bob_at(self, (self.steps + 1) * DT, xp)[0]
         self.steps += 1
-        reward = -0.05 * thr - 0.02 * xp.abs(rcs) - 0.03
+        reward = -0.05 * thr - 0.02 * xp.abs(rcs) - 0.03 - SMOOTH_COST * jerk - SPIN_COST * xp.abs(self.w)
         result = xp.zeros(self.n, dtype=int)
 
         # contacts

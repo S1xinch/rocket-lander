@@ -63,3 +63,16 @@ def test_flying_away_from_the_route_costs_but_heading_along_it_does_not(monkeypa
 
     assert path_cost(3.0) > 0.3           # swinging out sideways: an arc it will have to undo
     assert path_cost(0.0) < 0.1           # dropping straight down onto the pad: free
+
+
+def test_jerky_controls_and_spin_cost_more_than_steady_ones():
+    import copy
+    lv = Level(pad_x=10.0, spawn=(10.0, 20.0))
+
+    def total(acts):
+        r = Rocket(copy.deepcopy(lv))
+        return sum(r.step(np.array(a)) for a in acts)
+
+    steady = [[0.1, 0.0, 0.0]] * 20
+    jerky = [[0.1, s, -s] for s in [0.3, -0.3] * 10]    # same throttle, engine angle and side thrusters flapping
+    assert total(steady) - total(jerky) > 0.5

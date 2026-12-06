@@ -118,7 +118,6 @@ class App:
         self.clock = pygame.time.Clock()
         self.f_small = pygame.font.SysFont("segoeui,arial,helvetica", 15)
         self.f_med = pygame.font.SysFont("segoeui,arial,helvetica", 18, bold=True)
-        self.f_big = pygame.font.SysFont("segoeui,arial,helvetica", 34, bold=True)
         self.f_huge = pygame.font.SysFont("segoeui,arial,helvetica", 44, bold=True)
         self.rng = np.random.default_rng()
 
@@ -132,7 +131,6 @@ class App:
         self.train_out = None
         self.train_status = "Not training" if brain_ok else "This version's rocket sees differently, so your old brain was moved aside. Training starts fresh."
         self.train_sps = 0.0
-        self.train_workers = 0
         self.train_log = []
         self.confirm_reset = False
         self.brain_view = BrainView()
@@ -290,7 +288,6 @@ class App:
                         self.train_status = self.train_status.replace(", learning on the Mac's GPU", "")
                     self.train_log = (self.train_log + msg["log"])[-6:]
                 elif msg["type"] == "started":
-                    self.train_workers = msg["workers"]
                     self.train_log = (self.train_log + msg.get("log", []))[-6:]
                     method = trainer.METHODS.get(msg.get("method"), "PPO")
                     self.train_status = (f"Training ({method}) on the NVIDIA GPU" if msg.get("device") == "gpu"
@@ -379,22 +376,16 @@ class App:
         return int(self.brain_meta().get("level", 1))
 
     def start_train_view(self):
-        self.train_view_level = self.train_level()
         self.new_train_round()
 
     def new_train_round(self):
         n = self.train_level()
+        if n == trainer.TOP_LEVEL:      # last level unlocked: show a random level each round, like training does
+            n = int(self.rng.integers(1, n + 1))
         self.train_view_level = n
         base = int(self.rng.integers(1 << 30))
-        self.flyers = []
-        route = RouteMap()
-        for i in range(self.cfg["rockets"]):
-            lv = make_level(n, np.random.default_rng(base))
-            r2 = np.random.default_rng(base + i + 1)
-            if lv.checkpoint:       # the Moon Mission launches every rocket off the pad
-                respawn(lv, n, r2)
-                self.flyers.append(Flyer(lv, self.policy))   # own route map: it switches to the pad after the ring
-                continue
+
+        def place(lv, r2):
             m = sim.MAP     # bigger maps spread the rockets wider
             lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4) * m, 2.5, sim.W - 2.5)),
                         float(r2.uniform(sim.H - 8, sim.H - 3)))
@@ -404,13 +395,27 @@ class App:
                             float(r2.uniform(14, 20) * m))
             if levels.RANDOM_SPAWN:         # show the starts training uses
                 respawn(lv, n, r2)
-            if self._spawn_blocked(lv):
-                continue
-            self.flyers.append(Flyer(lv, self.policy, route if not (lv.pad_vx or lv.switch_kind == 1) else None))
-        if not self.flyers:
-            self.flyers.append(Flyer(make_level(n, np.random.default_rng(base)), self.policy))
+
+        self.flyers = (self.make_flyers(n, base, [base + i + 1 for i in range(self.cfg["rockets"])], self.policy, place)
+                       or [Flyer(make_level(n, np.random.default_rng(base)), self.policy)])
         self.level = self.flyers[0].rocket.level
         self.round_wait = 0
+
+    def make_flyers(self, n, seed, spawn_seeds, policy, place):
+        """Rockets on copies of one level-n layout, each started its own way by place(lv, rng).
+        Any that would start inside a block are left out."""
+        route, flyers = RouteMap(), []
+        for s in spawn_seeds:
+            lv = make_level(n, np.random.default_rng(seed))
+            r2 = np.random.default_rng(s)
+            if lv.checkpoint:       # the Moon Mission launches every rocket off the pad, each with its own route map:
+                respawn(lv, n, r2)  # it switches to the pad after the ring
+                flyers.append(Flyer(lv, policy))
+                continue
+            place(lv, r2)
+            if not self._spawn_blocked(lv):     # a pad that moves or jumps changes its route map, so that can't be shared
+                flyers.append(Flyer(lv, policy, route if not (lv.pad_vx or lv.switch_kind == 1) else None))
+        return flyers
 
     def update_train(self):
         for f in self.flyers:
@@ -422,33 +427,20 @@ class App:
 
     # ------------------------------------------------------------ watch
     def start_watch(self):
-        self.watch_attempts = getattr(self, "watch_attempts", 0)
-        self.watch_landed = getattr(self, "watch_landed", 0)
         self.new_watch_round()
 
     def new_watch_round(self):
-        self.level = make_level(self.watch_level_n, self.rng)
-        self.flyers = []
-        route = RouteMap()
-        base_seed = self.rng.integers(1 << 30)
-        for i in range(self.cfg["rockets"]):
-            lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
-            spawn_rng = np.random.default_rng(base_seed + i + 1)
-            if lv.checkpoint:
-                respawn(lv, self.watch_level_n, spawn_rng)
-                self.flyers.append(Flyer(lv, self.policy))   # own route map: it switches to the pad after the ring
-                continue
-            lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4) * sim.MAP, 2.5, sim.W - 2.5)),
-                        float(spawn_rng.uniform(sim.H - 8, sim.H - 3)))
-            lv.spawn_v = (float(spawn_rng.uniform(-1.5, 1.5)), float(spawn_rng.uniform(-2, 0)))
+        n, base = self.watch_level_n, int(self.rng.integers(1 << 30))
+
+        def place(lv, r2):
+            lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-4, 4) * sim.MAP, 2.5, sim.W - 2.5)),
+                        float(r2.uniform(sim.H - 8, sim.H - 3)))
+            lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
             if not lv.tumble:
-                lv.spawn_angle = float(spawn_rng.uniform(-0.15, 0.15))
-            if self._spawn_blocked(lv):
-                continue
-            self.flyers.append(Flyer(lv, self.policy, route if not (lv.pad_vx or lv.switch_kind == 1) else None))
-        if not self.flyers:
-            lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
-            self.flyers.append(Flyer(lv, self.policy))
+                lv.spawn_angle = float(r2.uniform(-0.15, 0.15))
+
+        self.flyers = (self.make_flyers(n, base, [base + i + 1 for i in range(self.cfg["rockets"])], self.policy, place)
+                       or [Flyer(make_level(n, np.random.default_rng(base)), self.policy)])
         self.level = self.flyers[0].rocket.level
         self.round_counted = False
         self.round_wait = 0
@@ -478,7 +470,6 @@ class App:
         self.ckpts = sorted(glob.glob(os.path.join(self.brain, "checkpoints", "*.npz")))
         self.replay_seed = int(self.rng.integers(1 << 30))
         self.replay_idx = 0
-        self.replay_landed_shown = 0
         self.replay_policies = {}
         self.new_replay_batch()
 
@@ -493,31 +484,21 @@ class App:
             return
         idx = min(self.replay_idx, len(self.ckpts) - 1)
         pol = self.replay_policy(idx)
-        route = RouteMap()
-        self.flyers = []
-        for i in range(5):
-            lv = make_level(self.replay_level_n, np.random.default_rng(self.replay_seed))
-            r2 = np.random.default_rng(self.replay_seed + 1000 * self.replay_idx + i)
-            if lv.checkpoint:
-                respawn(lv, self.replay_level_n, r2)
-                self.flyers.append(Flyer(lv, pol))   # own route map: it switches to the pad after the ring
-                continue
+        seed = self.replay_seed
+
+        def place(lv, r2):
             lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3) * sim.MAP, 2.5, sim.W - 2.5)), lv.spawn[1])
             lv.spawn_v = (float(r2.uniform(-1.5, 1.5)), float(r2.uniform(-2, 0)))
-            if self._spawn_blocked(lv):
-                continue
-            self.flyers.append(Flyer(lv, pol, route if not lv.pad_vx else None))
+
+        self.flyers = self.make_flyers(self.replay_level_n, seed, [seed + 1000 * self.replay_idx + i for i in range(5)],
+                                       pol, place)
         self.level = self.flyers[0].rocket.level if self.flyers else make_level(6, self.rng)
         self.round_wait = 0
-        self.round_counted = False
 
     def update_replay(self):
         for f in self.flyers:
             f.step()
         if self.flyers and all(f.rocket.done for f in self.flyers):
-            if not self.round_counted:
-                self.round_counted = True
-                self.replay_landed_shown += sum(f.rocket.result == "landed" for f in self.flyers)
             self.round_wait += 1
             if self.round_wait > 30:
                 if self.replay_idx < len(self.ckpts) - 1:
@@ -637,7 +618,7 @@ class App:
         self.level_changed()
 
     # ------------------------------------------------------------ updates
-    def check_updates(self, manual=False):
+    def check_updates(self):
         if self.updating:
             return
         self.update_status = "Checking for updates..."
@@ -973,8 +954,7 @@ class App:
             def fuel(d):
                 self.edit.fuel = float(min(max(self.edit.fuel + d, 0.0), 20.0))
 
-            for label, fn, step in [("Wind", wind, 0.5), ("Pad width", pad_w, 0.2), ("Pad speed", pad_speed, 0.25),
-                                    ("Wind swing", swing, 0.5), ("Gravity", gravity, 1), ("Fuel", fuel, 2.0)]:
+            for fn, step in [(wind, 0.5), (pad_w, 0.2), (pad_speed, 0.25), (swing, 0.5), (gravity, 1), (fuel, 2.0)]:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: f(-s)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: f(s)))
                 y += 38
@@ -1008,15 +988,11 @@ class App:
                 cfg[k] = min(max(cfg[k] + d, lo), hi)
                 settings.save(cfg)
 
-            for label, key in [("Check for updates when the app opens", "check_updates_on_start"),
-                               ("Install updates automatically", "auto_install_updates"),
-                               ("Show flight trails", "trails"),
-                               ("Show sensor rays (1-2 rockets)", "show_rays")]:
+            for key in ("check_updates_on_start", "auto_install_updates", "trails", "show_rays"):
                 btns.append(Button((x0 + bw - 70, y, 70, 30), lambda k=key: "On" if cfg[k] else "Off",
                                    lambda k=key: flip(k), toggle=lambda k=key: cfg[k]))
                 y += SETTINGS_ROW
-            for label, key, lo, hi in [("Rockets in Watch", "rockets", 1, 12), ("Simulation speed", "speed", 1, 8),
-                                       ("Training processes", "train_workers", 0, 32)]:
+            for key, lo, hi in [("rockets", 1, 12), ("speed", 1, 8), ("train_workers", 0, 32)]:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda k=key, a=lo, b=hi: bump(k, -1, a, b)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda k=key, a=lo, b=hi: bump(k, 1, a, b)))
                 y += SETTINGS_ROW
@@ -1071,7 +1047,7 @@ class App:
                                toggle=lambda: cfg["surprises"]))
             y += SETTINGS_ROW
             y += 59
-            btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
+            btns.append(Button((x0, y, bw, 34), "Check for updates now", self.check_updates))
             if self.update_info and not self.updating:
                 btns.append(Button((x0, y + 42, bw, 34), f"Install {self.update_info['version']} and restart",
                                    self.install_update))

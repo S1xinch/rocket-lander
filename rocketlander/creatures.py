@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .backend import to_host
+from .backend import save_npz, to_host
 
 G = 9.81
 TICK = 1 / 60                # the brain decides 60 times a second
@@ -521,9 +521,7 @@ class Evolution:
                 "body": json.dumps(self.body.to_dict())}
 
     def save(self, path):
-        np.savez(path + ".tmp.npz", **self.state())
-        import os
-        os.replace(path + ".tmp.npz", path)
+        save_npz(path, self.state())
 
     @classmethod
     def load(cls, path, body, task, pop, hidden=HIDDEN, world="earth", shape=False):

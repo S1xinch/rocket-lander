@@ -14,12 +14,11 @@ format and saved brains fly the same in the app. A small penalty keeps its outpu
 """
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
 from .batch import NONE, RESULT_NAMES, TIMEOUT
-from .backend import to_host
+from .backend import save_npz, to_host
 from .ppo import MLP, Adam
 from .sim import ACT_DIM, OBS_DIM
 
@@ -64,9 +63,7 @@ class SAC:
         return d
 
     def save(self, path):
-        tmp = path + ".tmp.npz"
-        np.savez(tmp, **self.state())
-        os.replace(tmp, path)
+        save_npz(path, self.state())
 
     def load(self, path):
         """Pick up the critics from last time. Returns "" if it worked, else why not (and keeps fresh ones)."""

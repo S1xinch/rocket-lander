@@ -12,7 +12,7 @@ import json
 
 import numpy as np
 
-from .backend import array_module, to_host
+from .backend import array_module, save_npz, to_host
 
 GAMMA = 0.995
 # CAPS (Conditioning for Action Policy Smoothness): small penalties that teach smooth control
@@ -253,7 +253,7 @@ class Agent:
             arrays[f"b{i}"] = to_host(self.actor.params[2 * i + 1]).astype(np.float32)
         arrays["n_layers"] = np.array(len(self.actor.params) // 2)
         arrays["meta"] = np.array(json.dumps(meta or {}))
-        np.savez_compressed(path, **arrays)
+        save_npz(path, arrays)
 
     def actor_weights(self):
         return [to_host(p).astype(np.float32) for p in self.actor.params]

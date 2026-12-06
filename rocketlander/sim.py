@@ -63,6 +63,8 @@ MARGIN_X, MARGIN_Y = 0.8, 1.2
 SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
 SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, level and without drifting
 PATH_COST = 0.3           # per metre flown that doesn't bring the rocket closer along its route (arcs, detours)
+SMOOTH_COST = 0.03        # per step, for each full swing of throttle, engine angle or side thrusters since the last step
+SPIN_COST = 0.05          # per step, per rad/s of spin, so wobbling while hovering keeps costing
 PATH_SLACK = 0.9          # route distances are measured on a grid, so straight flight shows about 90% as progress
 FUEL_BONUS = 30.0          # extra landing reward for fuel left over, on levels with a fuel limit
 CP_RADIUS = 2.0            # how close the rocket's centre must get to a checkpoint to tick it off
@@ -327,6 +329,7 @@ class Rocket:
             left = max(lv.fuel - self.fuel_used, 0.0)
             thr = min(thr, left / DT)
             rcs = rcs if left - thr * DT > 0 else 0.0
+        jerk = abs(thr - self.throttle) + abs(gim - self.gimbal) / MAX_GIMBAL + abs(rcs - self.rcs)
         self.throttle, self.gimbal, self.rcs = thr, gim, rcs
         wind = float(wind_at(lv, self.steps * DT)[0])
         h = DT / SUBSTEPS
@@ -362,7 +365,7 @@ class Rocket:
             self.solids[-1] = self.pad[0]
             self.all_rects[-1] = self.pad[0]
         self.steps += 1
-        reward = -0.05 * thr - 0.02 * abs(rcs) - 0.03
+        reward = -0.05 * thr - 0.02 * abs(rcs) - 0.03 - SMOOTH_COST * jerk - SPIN_COST * abs(self.w)
         self._check_contacts()
         if self.done:
             if self.result == "landed":

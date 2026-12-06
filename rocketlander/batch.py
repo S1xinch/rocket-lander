@@ -17,7 +17,8 @@ from .sim import (ANG_DAMP, BODY_PTS, CP_BONUS, CP_RADIUS, DT, FUEL_BONUS, GRID,
 # per-rocket copies of these Level fields (wind_at and bob_at read them by name off the sim)
 LEVEL_FIELDS = ("wind", "wind_amp", "wind_period", "wind_phase", "gust", "gravity", "fuel",
                 "bob_amp", "bob_period", "bob_phase", "pad_x", "pad_top", "pad_w", "pad_vx",
-                "time_mult", "fail_at", "fail_for", "fail_part")
+                "time_mult", "fail_at", "fail_for", "fail_part", "thrust", "leak", "spawn_w",
+                "switch_at", "switch_kind", "switch_x", "switch_y")
 
 FAR = np.array([1e6, 1e6, 1e6 + 1, 1e6 + 1])  # filler for unused block slots
 RAY_ANG = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
@@ -131,7 +132,7 @@ class BatchSim:
         self.pad_slot[I] = xp.round(self.pad_x[I] * 2) / 2
         self.pad_dy[I] = 0.0
         self.pad_dy[I] = bob_at(self, 0.0, xp)[0][I]
-        self.w[I] = 0.0
+        self.w[I] = self.spawn_w[I]
         self.thr[I] = 0.0
         self.gim[I] = 0.0
         self.rcs[I] = 0.0
@@ -215,7 +216,7 @@ class BatchSim:
         rcs = xp.where(side_out, 0.0, rcs)
         thr = xp.where(limited, xp.minimum(thr, left / DT), thr)
         rcs = xp.where(limited & (left - thr * DT <= 0), 0.0, rcs)
-        self.fuel_used += (thr + RCS_FUEL * xp.abs(rcs)) * DT
+        self.fuel_used += (thr + RCS_FUEL * xp.abs(rcs) + self.leak) * DT
         jerk = xp.abs(thr - self.thr) + xp.abs(gim - self.gim) / MAX_GIMBAL + xp.abs(rcs - self.rcs)
         self.thr, self.gim, self.rcs = thr, gim, rcs
         wind = wind_at(self, self.time(), xp)[0]
@@ -223,7 +224,7 @@ class BatchSim:
         spin = -thr * xp.sin(gim) / xp.sin(MAX_GIMBAL) * MAX_SPIN_ACCEL - rcs * RCS_SPIN
         S = rcs * RCS_ACCEL
         for _ in range(SUBSTEPS):
-            T = thr * MAX_THRUST
+            T = thr * MAX_THRUST * self.thrust
             ax = -T * xp.sin(self.a + gim) + S * xp.cos(self.a) + wind
             ay = T * xp.cos(self.a + gim) + S * xp.sin(self.a) - self.gravity
             alpha = spin - ANG_DAMP * self.w
@@ -259,6 +260,7 @@ class BatchSim:
 
         self.pad_dy = bob_at(self, (self.steps + 1) * DT, xp)[0]
         self.steps += 1
+        switched = self._switch()
         reward = -0.05 * thr - 0.02 * xp.abs(rcs) - 0.03 - SMOOTH_COST * jerk - SPIN_COST * xp.abs(self.w)
         result = xp.zeros(self.n, dtype=int)
 
@@ -309,11 +311,34 @@ class BatchSim:
         phi, d = self.potential()
         moved = xp.hypot(self.vx, self.vy) * DT
         wasted = xp.minimum(xp.maximum(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
-        shaped = going if reached is None else going & ~reached
+        shaped = going & ~switched if reached is None else going & ~reached & ~switched
         reward[shaped] += phi[shaped] - self.phi[shaped] - PATH_COST * wasted[shaped]
         self.phi = xp.where(going, phi, self.phi)
         self.route_d = xp.where(going, d, self.route_d)
         return reward, result
+
+    def _switch(self):
+        """Mid-flight switches due this step (see sim.Rocket.switch). Returns which rockets switched."""
+        xp = self.xp
+        due = (self.switch_at > 0) & ((self.steps - 1) * DT < self.switch_at) & (self.switch_at <= self.steps * DT)
+        hit = to_host(xp.nonzero(due)[0])
+        if not len(hit):
+            return due
+        k = xp.asarray(hit)
+        kind = self.switch_kind[k]
+        for code, name in ((2, "gravity"), (3, "wind")):
+            j = k[kind == code]
+            getattr(self, name)[j] = self.switch_x[j]
+        pad = k[kind == 1]
+        if len(pad):
+            self.pad_x[pad], self.pad_top[pad] = self.switch_x[pad], self.switch_y[pad]
+            self.pad_slot[pad] = xp.round(self.pad_x[pad] * 2) / 2
+            moved = to_host(pad)
+            px, py = to_host(self.pad_x[pad]), to_host(self.pad_top[pad])
+            for m, i in enumerate(moved):
+                self.levels[i].pad_x, self.levels[i].pad_top = float(px[m]), float(py[m])
+            self._routes(moved)
+        return due
 
     # ---------------------------------------------------------------- what the AI sees
     def observe(self):
@@ -340,7 +365,7 @@ class BatchSim:
                           (b[..., 2] - b[..., 0]) / 20, (b[..., 3] - b[..., 1]) / 20], axis=2)
         feats = xp.where(ok, feats, 0.0).reshape(self.n, -1)
         main_out, side_out = engine_out(self, self.time())
-        new = xp.stack([main_out.astype(float), side_out.astype(float), self.cp_left], axis=1)
+        new = xp.stack([main_out.astype(float), side_out.astype(float), self.cp_left, (self.thrust - 1) * 2], axis=1)
         obs = xp.concatenate([core, rays, feats, new], axis=1)
         assert obs.shape[1] == OBS_DIM
         return xp.clip(obs, -5, 5).astype(xp.float32)

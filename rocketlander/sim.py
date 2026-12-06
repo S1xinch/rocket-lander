@@ -100,7 +100,7 @@ def softness(vy, vx_rel, angle):
     return (0.6 * (1 - abs(vy) / SAFE_VY) + 0.2 * (1 - abs(vx_rel) / SAFE_VX)
             + 0.2 * (1 - abs(angle) / SAFE_ANGLE))
 
-NEW_INPUTS = 3             # added in 0.8.8 (engine out, side thrusters out, checkpoints left); older brains get zero weights
+NEW_INPUTS = 4             # added since 0.8.8 (engine out, side thrusters out, checkpoints left, engine power); older brains get zero weights
 OBS_DIM = 8 + 5 + 3 + 4 + N_RAYS + 4 * K_OBS + NEW_INPUTS
 
 def _bounds():
@@ -140,6 +140,15 @@ class Level:
     fail_at: float = 0.0         # engine failure: when it starts (seconds),
     fail_for: float = 0.0        # how long it lasts (0 = no failure),
     fail_part: int = 0           # and what fails: 1 main engine, 2 side thrusters
+    thrust: float = 1.0          # engine power compared to normal (the weak engine curveball)
+    leak: float = 0.0            # fuel leaking out of the tank, throttle-seconds per second
+    spawn_w: float = 0.0         # spin at the start (the tumbling start curveball)
+    tumble: bool = False         # every start on this layout tumbles (kept through respawns)
+    switch_at: float = 0.0       # mid-flight switch: when it happens (seconds, 0 = never),
+    switch_kind: int = 0         # what switches: 1 pad moves to (switch_x, switch_y), 2 gravity becomes switch_x,
+    switch_x: float = 0.0        # 3 wind becomes switch_x
+    switch_y: float = 0.0
+    twist: str = ""              # what's extra hard about this flight, for the app to show
     name: str = ""
 
     def pad_rect(self):
@@ -287,7 +296,7 @@ class Rocket:
         lv = self.level
         self.x, self.y = lv.spawn
         self.vx, self.vy = lv.spawn_v
-        self.a, self.w = lv.spawn_angle, 0.0
+        self.a, self.w = lv.spawn_angle, lv.spawn_w
         self.throttle, self.gimbal, self.rcs = 0.0, 0.0, 0.0
         self.steps = 0
         self.done = False
@@ -334,7 +343,7 @@ class Rocket:
         wind = float(wind_at(lv, self.steps * DT)[0])
         h = DT / SUBSTEPS
         for _ in range(SUBSTEPS):
-            T = thr * MAX_THRUST
+            T = thr * MAX_THRUST * lv.thrust
             S = rcs * RCS_ACCEL    # pushes along the rocket's own sideways axis
             ax = -T * math.sin(self.a + gim) + S * math.cos(self.a) + wind
             ay = T * math.cos(self.a + gim) + S * math.sin(self.a) - lv.gravity
@@ -347,7 +356,7 @@ class Rocket:
             self.y += self.vy * h
             self.a += self.w * h
         self.a = (self.a + math.pi) % (2 * math.pi) - math.pi
-        self.fuel_used += (thr + RCS_FUEL * abs(rcs)) * DT
+        self.fuel_used += (thr + RCS_FUEL * abs(rcs) + lv.leak) * DT
         # moving pad
         if lv.pad_vx:
             lv.pad_x += lv.pad_vx * DT
@@ -365,6 +374,9 @@ class Rocket:
             self.solids[-1] = self.pad[0]
             self.all_rects[-1] = self.pad[0]
         self.steps += 1
+        switched = bool(lv.switch_at) and (self.steps - 1) * DT < lv.switch_at <= self.steps * DT
+        if switched:
+            self.switch()
         reward = -0.05 * thr - 0.02 * abs(rcs) - 0.03 - SMOOTH_COST * jerk - SPIN_COST * abs(self.w)
         self._check_contacts()
         if self.done:
@@ -383,11 +395,25 @@ class Rocket:
             self.route.build(lv, self.solids)
             self.phi, self.route_d = self.potential()
             return reward + CP_BONUS
+        if switched:                   # new goal or new physics: restart the shaping from here
+            self.phi, self.route_d = self.potential()
+            return reward
         phi, d = self.potential()
         moved = math.hypot(self.vx, self.vy) * DT
         reward += phi - self.phi - PATH_COST * min(max(PATH_SLACK * moved - (self.route_d - d), 0.0), moved)
         self.phi, self.route_d = phi, d
         return reward
+
+    def switch(self):
+        """The mid-flight switch: the pad jumps somewhere else, or gravity or the wind changes."""
+        lv = self.level
+        if lv.switch_kind == 1:
+            lv.pad_x, lv.pad_top = lv.switch_x, lv.switch_y
+            self.refresh_level()
+        elif lv.switch_kind == 2:
+            lv.gravity = lv.switch_x
+        elif lv.switch_kind == 3:
+            lv.wind = lv.switch_x
 
     def potential(self):
         d, _, _ = self.route.query(self.x, self.y)
@@ -465,5 +491,5 @@ class Rocket:
                 feats[k] = [((x0 + x1) / 2 - self.x) / 10, ((y0 + y1) / 2 - self.y) / 10,
                             (x1 - x0) / 20, (y1 - y0) / 20]
         o.extend(feats.ravel().tolist())
-        o.extend([float(f) for f in engine_out(lv, self.steps * DT)] + [self.cp_left])
+        o.extend([float(f) for f in engine_out(lv, self.steps * DT)] + [self.cp_left, (lv.thrust - 1) * 2])
         return np.clip(np.array(o, dtype=np.float32), -5, 5)

@@ -228,7 +228,7 @@ def test_app_starts_only_one_update_at_a_time(monkeypatch):
     a.update_info = {"version": "9.9.9", "url": "https://example.invalid/x.zip", "assets": {}}
     a.install_update()
     a.install_update()          # a second click (or the banner, or an automatic check) while downloading
-    a.check_updates(True)
+    a.check_updates()
     release.set()
     for t in threading.enumerate():
         if t is not threading.current_thread() and t.daemon:

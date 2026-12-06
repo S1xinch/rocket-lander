@@ -72,3 +72,24 @@ def test_random_start_spots_stay_clear_and_spread_out(monkeypatch):
             assert not any(x0 - m < sx < x1 + m and y0 - m < sy < y1 + m for x0, y0, x1, y1 in lv.obstacles)
             ys.append(sy)
     assert min(ys) < 12 and max(ys) > 24      # not just along the top any more
+
+
+def test_saves_are_swapped_in_whole_and_old_compressed_files_still_load(tmp_path):
+    from rocketlander.policy import NumpyPolicy
+    tr = Trainer(str(tmp_path), n_workers=1, seed=3)
+    pol = str(tmp_path / "policy.npz")
+    np.savez_compressed(pol, w0=np.ones((2, 2), np.float32), b0=np.zeros(2, np.float32), n_layers=np.array(1))
+    assert NumpyPolicy(pol).weights[0][0].sum() == 4          # brains saved by 0.9.0 and earlier
+    tr.save()
+    assert not [p for p in os.listdir(tmp_path) if ".tmp" in p]
+    assert len(NumpyPolicy(pol).weights) == len(tr.agent.hidden) + 1
+
+
+def test_last_level_gives_every_level_an_equal_turn():
+    from rocketlander.trainer import EnvSet, TOP_LEVEL
+    envs = EnvSet(2, seed=1)
+    envs.max_level = TOP_LEVEL
+    picks = np.bincount([envs.pick() for _ in range(5600)], minlength=TOP_LEVEL + 1)[1:]
+    assert picks.min() > 300 and picks.max() < 500          # about 400 each, not half on the last level
+    envs.max_level = 5
+    assert sum(envs.pick() == 5 for _ in range(1000)) > 500  # earlier on, the newest level still gets most turns

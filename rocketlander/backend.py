@@ -7,8 +7,10 @@ and pick "NVIDIA GPU" in Settings (or train.py --device gpu).
 from __future__ import annotations
 
 import glob
+import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -118,3 +120,28 @@ def array_module(a):
 def to_host(a):
     """A numpy copy of an array that may live on the GPU."""
     return a.get() if type(a).__module__.startswith("cupy") else np.asarray(a)
+
+
+def save_npz(path, arrays):
+    """Uncompressed (brain weights barely compress, and compressing was most of the save time), written next
+    to the file and swapped in, so a crash mid-save never leaves half a file."""
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, **arrays)
+    _swap_in(tmp, path)
+
+
+def save_json(path, data):
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f)
+    _swap_in(path + ".tmp", path)
+
+
+def _swap_in(tmp, path):
+    for tries in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:      # Windows: a virus scanner or the app reading the file holds it for a moment
+            if tries == 19:
+                raise
+            time.sleep(0.05)

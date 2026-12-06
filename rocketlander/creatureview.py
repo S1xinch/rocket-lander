@@ -630,7 +630,7 @@ class CreatureScreen:
 
     def draw_build(self, scr, mouse):
         a = self.area
-        gx0, gy0 = self.b2s(0, 0)
+        gy0 = self.b2s(0, 0)[1]
         for i in range(-2, 40):
             x = self.b2s(i * 0.5, 0)[0]
             if a.x <= x <= a.right:

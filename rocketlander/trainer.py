@@ -19,7 +19,7 @@ import numpy as np
 from .levels import LEVEL_NAMES, make_level, respawn, set_engine_failures, set_random_spawn, set_surprises
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
-from .backend import get_xp, gpu_status, gpu_works, to_host
+from .backend import get_xp, gpu_status, gpu_works, save_json, save_npz, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .es import CLEAN, ES
 from .sac import SAC
@@ -64,12 +64,10 @@ class EnvSet:
         self.reset_many(range(n))
 
     def pick(self):
-        if self.rng.random() < 0.5:
+        # half the flights practise the newest level; once the last one is unlocked, every level gets an equal turn
+        if self.max_level < TOP_LEVEL and self.rng.random() < 0.5:
             return self.max_level
         return int(self.rng.integers(1, self.max_level + 1))
-
-    def reset_one(self, i):
-        self.reset_many([i])
 
     def reset_many(self, idxs):
         """New episodes. Layouts come from a pool so their route maps (the slow part) get reused;
@@ -235,11 +233,8 @@ class Trainer:
         if self.sac:
             self.sac.save(self.sac_path())
         self.progress["hist"] = {str(k): [bool(x) for x in v] for k, v in self.hist.items()}
-        tmp = os.path.join(self.brain, "state_tmp.npz")
-        np.savez(tmp, **self.agent.state())
-        os.replace(tmp, os.path.join(self.brain, "state.npz"))
-        with open(os.path.join(self.brain, "progress.json"), "w") as f:
-            json.dump(self.progress, f)
+        save_npz(os.path.join(self.brain, "state.npz"), self.agent.state())
+        save_json(os.path.join(self.brain, "progress.json"), self.progress)
         save_shape(self.brain, self.agent.hidden)
         self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta())
 
@@ -563,6 +558,7 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", o
                "meta": tr.meta(),
                "log": msgs[:]})
     msgs.clear()
+    error = None
     try:
         while True:
             try:
@@ -575,7 +571,12 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", o
             out_q.put({"type": "update", "meta": tr.meta(), "sps": tr.sps, "mlx": bool(tr.learner),
                        "weights": tr.agent.actor_weights(), "log": msgs[:]})
             msgs.clear()
+    except Exception as e:      # tell the app why, not just that it stopped; the traceback still goes to error.log
+        error = f"Stopped by an error: {type(e).__name__}: {e}. Details are in the error log (Settings)."
+        raise
     finally:
         tr.save()
         tr.stop_workers()
         out_q.put({"type": "stopped", "meta": tr.meta()})
+        if error:
+            out_q.put({"type": "error", "msg": error})

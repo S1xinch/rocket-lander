@@ -8,10 +8,10 @@ import numpy as np
 
 class NumpyPolicy:
     def __init__(self, path):
-        data = np.load(path, allow_pickle=False)
-        n = int(data["n_layers"])
-        self.weights = [(data[f"w{i}"], data[f"b{i}"]) for i in range(n)]
-        self.meta = json.loads(str(data["meta"])) if "meta" in data else {}
+        with np.load(path, allow_pickle=False) as data:     # closed at once, so training can swap in a new file
+            n = int(data["n_layers"])
+            self.weights = [(data[f"w{i}"], data[f"b{i}"]) for i in range(n)]
+            self.meta = json.loads(str(data["meta"])) if "meta" in data else {}
 
     @classmethod
     def from_weights(cls, flat, meta=None):

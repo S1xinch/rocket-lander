@@ -113,7 +113,7 @@ Evolution and SAC run in one process (on the GPU when there is one), and the Mac
 
 In the Moon Mission the brain's "target" inputs point at the ring until it has flown through it, then at the pad, and a "checkpoint to go" input tells it which half of the trip it's on.
 
-Once everything is unlocked, half of all training flights are Switch Up and the rest are spread over every other level, so the finished brain keeps facing new situations instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
+Once everything is unlocked, training jumps between all 14 levels at random, each getting an equal share, and the Train tab shows a random level each round too, so the finished brain keeps facing every situation instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
 
 ## Training on an NVIDIA GPU (experimental)
 

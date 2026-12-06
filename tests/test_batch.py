@@ -5,7 +5,7 @@ import pytest
 
 from rocketlander import sim as _sim
 from rocketlander.batch import RESULT_NAMES, BatchSim
-from rocketlander.levels import LEVEL_NAMES, make_level, set_engine_failures
+from rocketlander.levels import LEVEL_NAMES, make_level, set_engine_failures, set_surprises
 from rocketlander.sim import G, MAX_THRUST, Level, Rocket
 
 
@@ -22,11 +22,16 @@ def test_batch_matches_single_rocket_step_for_step(map_size):
     rng = np.random.default_rng(0)
     levels = [make_level(n, rng) for n in LEVEL_NAMES for _ in range(4)]
     set_engine_failures(True)
+    set_surprises(True)
     try:
         levels += [make_level(n, rng) for n in LEVEL_NAMES for _ in range(2)]
     finally:
         set_engine_failures(False)
+        set_surprises(False)
+    levels += [make_level(14, rng) for _ in range(12)]     # every kind of mid-flight switch
     assert any(lv.fail_for for lv in levels) and any(lv.checkpoint for lv in levels)
+    assert {1, 2, 3} <= {lv.switch_kind for lv in levels} and any(lv.leak for lv in levels)
+    assert any(lv.thrust < 1 for lv in levels) and any(lv.spawn_w for lv in levels)
     n_random = len(levels)
     hover = Level(pad_x=15.0, spawn=(5.0, 20.0))                      # holds still until time runs out
     touchdown = Level(pad_x=10.0, pad_top=2.0, pad_w=4.0, spawn=(10.0, 3.3), spawn_v=(0.0, -0.5))

@@ -17,6 +17,7 @@ DEFAULTS = {
     "max_steps": 500,            # flight time limit in sim steps (30 a second)
     "random_spawn": False,       # training rockets start anywhere clear on the map, not just along the top
     "engine_failures": False,    # engines cut out for a moment mid-flight, so the brain learns to recover
+    "surprises": False,          # half of all flights get a curveball (weak engine, tumble, leak) or a mid-flight switch
     "map_size": 1.0,             # world is this many times wider and taller than 20 x 30 m (sim.MAP_SIZES)
     "fullscreen": False,         # F11 switches
 }

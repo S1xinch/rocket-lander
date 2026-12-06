@@ -52,3 +52,30 @@ def test_every_level_is_flyable():
             lv = make_level(n, rng)
             assert 1.0 <= lv.gravity <= 15.0 and len(lv.obstacles) <= 6
             assert np.isfinite(Rocket(lv).observe()).all()
+
+
+def test_pad_switch_moves_the_goal_mid_flight():
+    lv = Level(pad_x=5.0, pad_top=2.0, spawn=(10.0, 20.0), switch_at=0.5, switch_kind=1, switch_x=15.0, switch_y=3.0)
+    r = Rocket(lv)
+    before = r.observe()[8]                    # how far right the target is
+    for _ in range(15):
+        r.step([2 * G / 18.0 - 1, 0.0, 0.0])
+    assert (lv.pad_x, lv.pad_top) == (15.0, 3.0) and r.observe()[8] > 0 > before
+
+
+def test_weak_engine_leak_and_tumble():
+    def climb(thrust):
+        r = Rocket(Level(thrust=thrust, spawn=(10.0, 10.0)))
+        for _ in range(30):
+            r.step([1.0, 0.0, 0.0])
+        return r.vy
+    assert climb(0.7) < climb(1.0) - 4
+    r = Rocket(Level(fuel=5.0, leak=0.3, spawn=(10.0, 25.0)))
+    for _ in range(30):
+        r.step([-1.0, 0.0, 0.0])
+    assert abs(r.fuel_used - 0.3) < 1e-9
+    lv = make_level(13, np.random.default_rng(0))
+    lv.tumble = True
+    from rocketlander.levels import respawn
+    respawn(lv, 13, np.random.default_rng(1))
+    assert abs(lv.spawn_angle) >= 0.5 and abs(Rocket(lv).w) >= 0.8

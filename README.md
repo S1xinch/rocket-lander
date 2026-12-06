@@ -40,7 +40,7 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
   The **Brain builder** at the bottom picks the number of hidden layers (1 to 4) and neurons per layer (32 to 512); the standard brain is 2 x 128. Growing keeps what it has learned: wider layers get new neurons that start out switched off, and a new layer goes in just before the output and starts out passing signals straight through, so the rocket flies almost exactly as before and learns from there. Fewer layers or fewer neurons need a fresh brain, and it asks you to click twice first. Old Training Replay snapshots keep working whatever size they were.
 - **Creatures**: build a creature and evolve it (see below).
-- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays, the number of training processes, the learning method (PPO, Evolution or SAC, see below) and the flight time limit (10 seconds to about a minute; 17 by default). A longer limit gives the rocket time to try careful, slow landings; a shorter one makes it hurry. **Random start spots** makes training rockets start anywhere on the map that's well clear of blocks and not right above the pad, for more varied practice. **Map size** makes the world 1.5, 2 or 3 times wider and taller (up to 60 x 90 m): the view zooms out to fit, rockets start spread across it, Obstacles levels get more blocks (same number per square metre) and the flight time limit stretches by the same amount, so the brain practises long flights. The same brain works at every size. **Engine failures** makes most training flights lose an engine for a moment: either the main engine cuts out for half a second to a second, or the side thrusters stop for one to two and a half seconds. The brain gets an input that says which one is out, so it can learn to ride it out and recover. Brains from before 0.8.8 get those new inputs with zero weights, so they fly exactly as before and learn to use them. Evolution is marked slow and experimental: it learns, but needs about ten times the flying PPO does. Training changes take effect when you leave Settings.
+- **Settings**: update options, how many rockets are on screen, simulation speed, flight trails, sensor rays, the number of training processes, the learning method (PPO, Evolution or SAC, see below) and the flight time limit (10 seconds to about a minute; 17 by default). A longer limit gives the rocket time to try careful, slow landings; a shorter one makes it hurry. **Random start spots** makes training rockets start anywhere on the map that's well clear of blocks and not right above the pad, for more varied practice. **Map size** makes the world 1.5, 2 or 3 times wider and taller (up to 60 x 90 m): the view zooms out to fit, rockets start spread across it, Obstacles levels get more blocks (same number per square metre) and the flight time limit stretches by the same amount, so the brain practises long flights. The same brain works at every size. **Engine failures** makes most training flights lose an engine for a moment: either the main engine cuts out for half a second to a second, or the side thrusters stop for one to two and a half seconds. The brain gets an input that says which one is out, so it can learn to ride it out and recover. Brains from before 0.8.8 (or 0.9 for the engine power input) get those new inputs with zero weights, so they fly exactly as before and learn to use them. Evolution is marked slow and experimental: it learns, but needs about ten times the flying PPO does. Training changes take effect when you leave Settings.
 
 ## Creatures
 
@@ -62,10 +62,11 @@ The physics is simple on purpose: joints are 1 kg points, bones and muscles are 
 
 ## How the rocket sees things
 
-Every step it gets 52 numbers:
+Every step it gets 56 numbers:
 
 - its speed, tilt, spin, position, the wind right now and which way the wind is changing
-- the gravity, and how much fuel is left
+- the gravity, how much fuel is left, and how strong its engine is today
+- whether the main engine or side thrusters are out right now, and (in the Moon Mission) whether the ring is still to come
 - where the pad is compared to it, how wide it is and how fast it's moving (sideways and, on a sea barge, up and down)
 - a route arrow pointing along the shortest path to the pad around obstacles, plus how long that path is
 - 16 distance sensors in a circle
@@ -107,8 +108,12 @@ Evolution and SAC run in one process (on the GPU when there is one), and the Mac
 | 10 Sea Landing | a barge low on the water that bobs and drifts |
 | 11 Everything | all of it mixed together |
 | 12 Moon Mission | lift off from a pad on Earth, fly over the top of the Moon through the blue ring, then come back down and land on the same pad. Touching down before the ring counts as a crash, the flight time limit is doubled, and most flights get an engine failure |
+| 13 Curveballs | one or two surprises about the rocket itself: a weak engine (65 to 85% power, always enough to climb), a tumbling start (tilted up to 57 degrees and spinning), or a leaking tank that drains fuel even with the engine off |
+| 14 Switch Up | the finale: every flight takes the layout of a random earlier level, half get a curveball too, and partway through the flight something switches. The pad jumps to a new spot, gravity changes to another world, or the wind turns and blows hard the other way |
 
 In the Moon Mission the brain's "target" inputs point at the ring until it has flown through it, then at the pad, and a "checkpoint to go" input tells it which half of the trip it's on.
+
+Once everything is unlocked, half of all training flights are Switch Up and the rest are spread over every other level, so the finished brain keeps facing new situations instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
 
 ## Training on an NVIDIA GPU (experimental)
 

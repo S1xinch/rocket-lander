@@ -34,6 +34,7 @@ from . import sim
 from .sim import ACT_DIM, CP_RADIUS, DT, FLIGHT_STEPS, G, N_RAYS, WORLDS, Level, Rocket, RouteMap, ray_distances, engine_out, wind_at
 
 WINDOW = (1000, 820)      # starting window size, and the smallest the layout fits in
+SETTINGS_ROW = 34          # height of one row in Settings (14 rows have to fit the smallest window)
 WIN_W, WIN_H = WINDOW     # the window's real size right now; App.layout() keeps it current
 PANEL_W = 330
 TOP_H = 46
@@ -238,7 +239,8 @@ class App:
 
     def train_options(self):
         return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False),
-                "map_size": self.cfg.get("map_size", 1.0), "engine_failures": self.cfg.get("engine_failures", False)}
+                "map_size": self.cfg.get("map_size", 1.0), "engine_failures": self.cfg.get("engine_failures", False),
+                "surprises": self.cfg.get("surprises", False)}
 
     def wanted_setup(self):
         return self.cfg.get("train_method", "ppo"), tuple(self.train_options().items()), self.device()
@@ -404,7 +406,7 @@ class App:
                 respawn(lv, n, r2)
             if self._spawn_blocked(lv):
                 continue
-            self.flyers.append(Flyer(lv, self.policy, route if not lv.pad_vx else None))
+            self.flyers.append(Flyer(lv, self.policy, route if not (lv.pad_vx or lv.switch_kind == 1) else None))
         if not self.flyers:
             self.flyers.append(Flyer(make_level(n, np.random.default_rng(base)), self.policy))
         self.level = self.flyers[0].rocket.level
@@ -439,10 +441,11 @@ class App:
             lv.spawn = (float(np.clip(lv.spawn[0] + spawn_rng.uniform(-4, 4) * sim.MAP, 2.5, sim.W - 2.5)),
                         float(spawn_rng.uniform(sim.H - 8, sim.H - 3)))
             lv.spawn_v = (float(spawn_rng.uniform(-1.5, 1.5)), float(spawn_rng.uniform(-2, 0)))
-            lv.spawn_angle = float(spawn_rng.uniform(-0.15, 0.15))
+            if not lv.tumble:
+                lv.spawn_angle = float(spawn_rng.uniform(-0.15, 0.15))
             if self._spawn_blocked(lv):
                 continue
-            self.flyers.append(Flyer(lv, self.policy, route if not lv.pad_vx else None))
+            self.flyers.append(Flyer(lv, self.policy, route if not (lv.pad_vx or lv.switch_kind == 1) else None))
         if not self.flyers:
             lv = make_level(self.watch_level_n, np.random.default_rng(base_seed))
             self.flyers.append(Flyer(lv, self.policy))
@@ -1011,12 +1014,12 @@ class App:
                                ("Show sensor rays (1-2 rockets)", "show_rays")]:
                 btns.append(Button((x0 + bw - 70, y, 70, 30), lambda k=key: "On" if cfg[k] else "Off",
                                    lambda k=key: flip(k), toggle=lambda k=key: cfg[k]))
-                y += 37
+                y += SETTINGS_ROW
             for label, key, lo, hi in [("Rockets in Watch", "rockets", 1, 12), ("Simulation speed", "speed", 1, 8),
                                        ("Training processes", "train_workers", 0, 32)]:
                 btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda k=key, a=lo, b=hi: bump(k, -1, a, b)))
                 btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda k=key, a=lo, b=hi: bump(k, 1, a, b)))
-                y += 37
+                y += SETTINGS_ROW
 
             def flip_device():
                 cfg["train_device"] = "cpu" if self.device() == "gpu" else "gpu"
@@ -1024,7 +1027,7 @@ class App:
 
             btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "GPU" if self.device() == "gpu" else "CPU",
                                flip_device, toggle=lambda: self.device() == "gpu"))
-            y += 37
+            y += SETTINGS_ROW
 
             def next_method():
                 keys = list(trainer.METHODS)
@@ -1033,7 +1036,7 @@ class App:
 
             btns.append(Button((x0 + bw - 200, y, 200, 30), lambda: METHOD_LABELS.get(cfg.get("train_method"), "PPO"),
                                next_method))
-            y += 37
+            y += SETTINGS_ROW
 
             def bump_flight(d):
                 i = FLIGHT_STEPS.index(sim.MAX_STEPS) if sim.MAX_STEPS in FLIGHT_STEPS else 1
@@ -1043,10 +1046,10 @@ class App:
 
             btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda: bump_flight(-1)))
             btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_flight(1)))
-            y += 37
+            y += SETTINGS_ROW
             btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["random_spawn"] else "Off",
                                lambda: (flip("random_spawn"), trainer.apply_options(self.train_options())), toggle=lambda: cfg["random_spawn"]))
-            y += 37
+            y += SETTINGS_ROW
 
             def bump_map(d):
                 sizes = sim.MAP_SIZES
@@ -1058,11 +1061,15 @@ class App:
 
             btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda: bump_map(-1)))
             btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda: bump_map(1)))
-            y += 37
+            y += SETTINGS_ROW
             btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["engine_failures"] else "Off",
                                lambda: (flip("engine_failures"), trainer.apply_options(self.train_options())),
                                toggle=lambda: cfg["engine_failures"]))
-            y += 37
+            y += SETTINGS_ROW
+            btns.append(Button((x0 + bw - 70, y, 70, 30), lambda: "On" if cfg["surprises"] else "Off",
+                               lambda: (flip("surprises"), trainer.apply_options(self.train_options())),
+                               toggle=lambda: cfg["surprises"]))
+            y += SETTINGS_ROW
             y += 59
             btns.append(Button((x0, y, bw, 34), "Check for updates now", lambda: self.check_updates(True)))
             if self.update_info and not self.updating:
@@ -1162,6 +1169,8 @@ class App:
             self.text(f"Level: {self.watch_level_n}. {LEVEL_NAMES[self.watch_level_n]}", (x0, y + 30))
             rate = self.watch_landed / self.watch_attempts * 100 if self.watch_attempts else 0
             self.text(f"Landed {self.watch_landed} of {self.watch_attempts} ({rate:.0f}%)", (x0, y + 52))
+            if self.level.twist:
+                self.text(self.level.twist[:44], (x0, y + 74), color=MUTED)
             self.text("Pick a level:", (x0, y + 110), color=MUTED)
         elif name == "replay":
             m = self.replay_meta()
@@ -1203,18 +1212,18 @@ class App:
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
                           "Training CPU processes", "Train on", "Method", "Flight time limit",
-                          "Random start spots", "Map size", "Engine failures"]:
+                          "Random start spots", "Map size", "Engine failures", "Surprises on every level"]:
                 self.text(label, (x0, yy))
-                yy += 37
-            self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 244), anchor="topright")
-            self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 281), anchor="topright")
+                yy += SETTINGS_ROW
+            self.text(f"{self.cfg['rockets']}", (WIN_W - 110, TOP_H + 96 + 4 * SETTINGS_ROW), anchor="topright")
+            self.text(f"{self.cfg['speed']}x", (WIN_W - 110, TOP_H + 96 + 5 * SETTINGS_ROW), anchor="topright")
             tw = self.cfg.get("train_workers", 0)
-            self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 318), anchor="topright")
-            self.text(f"{sim.flight_steps() * DT:.0f} s", (WIN_W - 110, TOP_H + 429), anchor="topright")
-            self.text(f"{sim.W:.0f} x {sim.H:.0f} m", (WIN_W - 110, TOP_H + 503), anchor="topright")
+            self.text("Auto" if not tw else str(tw), (WIN_W - 110, TOP_H + 96 + 6 * SETTINGS_ROW), anchor="topright")
+            self.text(f"{sim.flight_steps() * DT:.0f} s", (WIN_W - 110, TOP_H + 96 + 9 * SETTINGS_ROW), anchor="topright")
+            self.text(f"{sim.W:.0f} x {sim.H:.0f} m", (WIN_W - 110, TOP_H + 96 + 11 * SETTINGS_ROW), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
             for i, chunk in enumerate(self.wrap(gpu_line + " Training changes take effect when you leave Settings.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 566 + i * 18), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 90 + 14 * SETTINGS_ROW + i * 18), color=MUTED)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"

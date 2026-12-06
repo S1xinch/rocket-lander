@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from .levels import LEVEL_NAMES, make_level, respawn, set_engine_failures, set_random_spawn
+from .levels import LEVEL_NAMES, make_level, respawn, set_engine_failures, set_random_spawn, set_surprises
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, to_host
@@ -27,7 +27,7 @@ from . import sim
 from .sim import ACT_DIM, NEW_INPUTS, OBS_DIM, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
-PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6, 12: 0.5}
+PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6, 12: 0.5, 13: 0.5, 14: 0.5}
 PASS_WINDOW = 150
 ROLLOUT_STEPS = 128       # steps each rocket flies between learning rounds
 LOCAL_ENVS = 64           # rockets when training in a single process
@@ -137,6 +137,7 @@ def apply_options(options):
         sim.set_max_steps(options["max_steps"])
     set_random_spawn(options.get("random_spawn", False))
     set_engine_failures(options.get("engine_failures", False))
+    set_surprises(options.get("surprises", False))
 
 
 def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
@@ -402,7 +403,7 @@ def check_brain(brain_dir):
     path = os.path.join(brain_dir, "policy.npz")
     try:
         with np.load(path) as d:
-            ok = d["w0"].shape[0] in (OBS_DIM, OBS_DIM - NEW_INPUTS)
+            ok = OBS_DIM - NEW_INPUTS <= d["w0"].shape[0] <= OBS_DIM
     except FileNotFoundError:
         return True
     except Exception:
@@ -418,7 +419,7 @@ def check_brain(brain_dir):
 
 
 def add_inputs(brain_dir):
-    """Brains from before 0.8.8 lack the last NEW_INPUTS inputs. Give them zero weights so they fly exactly
+    """Brains from before 0.8.8 or 0.9 lack some of the last NEW_INPUTS inputs. Give them zero weights so they fly exactly
     as before and learn to use them from there (the brain, its learning state and its checkpoints)."""
     path = os.path.join(brain_dir, "policy.npz")
     with np.load(path) as d:

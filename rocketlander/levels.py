@@ -19,6 +19,8 @@ LEVEL_NAMES = {
     10: "Sea Landing",
     11: "Everything",
     12: "Moon Mission",
+    13: "Curveballs",
+    14: "Switch Up",
 }
 
 
@@ -57,6 +59,13 @@ def _spawn(rng, lv, x_range=None, y_range=None):
     lv.spawn = (float(rng.uniform(*x_range)), float(rng.uniform(*y_range)))
     lv.spawn_v = (float(rng.uniform(-1.5, 1.5)), float(rng.uniform(-2.0, 0.0)))
     lv.spawn_angle = float(rng.uniform(-0.15, 0.15))
+    if lv.tumble:
+        _tumble_start(rng, lv)
+
+
+def _tumble_start(rng, lv):
+    lv.spawn_angle = float(rng.choice([-1, 1]) * rng.uniform(0.5, 1.0))
+    lv.spawn_w = float(rng.choice([-1, 1]) * rng.uniform(0.8, 2.0))
 
 
 def _near_pad(rng, lv):
@@ -120,6 +129,78 @@ def _mission(rng, lv):
         _wind(rng, lv, 1.5)
 
 
+def _add_twist(lv, text):
+    lv.twist = f"{lv.twist}, {text}" if lv.twist else text
+
+
+def _weak_engine(rng, lv):
+    """Less engine power, but always enough to climb on this world."""
+    lv.thrust = float(min(1.0, max(rng.uniform(0.65, 0.85), 1.35 * lv.gravity / sim.MAX_THRUST)))
+    if lv.thrust < 1.0:
+        _add_twist(lv, f"weak engine {lv.thrust:.0%}")
+
+
+def _tumble(rng, lv):
+    if lv.checkpoint:
+        return                 # the mission launches off the pad
+    lv.tumble = True
+    _tumble_start(rng, lv)
+    _add_twist(lv, "tumbling start")
+
+
+def _leak(rng, lv):
+    """A leaking tank: fuel drains away even with the engine off, so there's no time to hang about."""
+    if not lv.fuel:
+        _fuel(rng, lv)
+    lv.fuel *= 1.4 * lv.time_mult
+    lv.leak = float(rng.uniform(0.15, 0.35))
+    _add_twist(lv, "leaking fuel")
+
+
+def _new_pad_spot(rng, lv):
+    """Somewhere else for the pad: well away from where it was and clear of every block."""
+    half = lv.pad_w / 2
+    for _ in range(30):
+        x = float(rng.uniform(1.0 + half, sim.W - 1.0 - half))
+        top = lv.pad_top if lv.bob_amp else float(rng.uniform(1.0, 8.0 * sim.MAP))
+        if abs(x - lv.pad_x) < max(4.0, sim.W / 4):
+            continue
+        if not any(x0 < x + half + 1 and x1 > x - half - 1 and y0 < top + 3 and y1 > top - 1
+                   for x0, y0, x1, y1 in lv.obstacles):
+            return x, top
+    return None
+
+
+def _switch(rng, lv):
+    """Partway through the flight something changes: the pad moves, gravity changes or the wind turns."""
+    secs = sim.flight_steps() * lv.time_mult * sim.DT
+    lv.switch_at = float(rng.uniform(1.5, max(2.0, 0.35 * secs)))
+    kind = int(rng.integers(1, 4))
+    spot = _new_pad_spot(rng, lv) if kind == 1 else None
+    worlds = [g for g in WORLDS.values() if g != lv.gravity and lv.thrust * sim.MAX_THRUST >= 1.35 * g]
+    if kind == 1 and spot:
+        lv.switch_x, lv.switch_y = spot
+        _add_twist(lv, "pad moves")
+    elif kind == 2 and worlds:
+        lv.switch_x = float(rng.choice(worlds))
+        _add_twist(lv, "gravity changes")
+    else:
+        kind = 3
+        side = -np.sign(lv.wind) if lv.wind else rng.choice([-1, 1])
+        lv.switch_x = float(side * rng.uniform(2.0, 3.5))
+        _add_twist(lv, "wind turns")
+    lv.switch_kind = kind
+
+
+CURVEBALLS = (_weak_engine, _tumble, _leak)
+SURPRISES = False         # Settings option: half of all flights on every level get a curveball or a switch
+
+
+def set_surprises(on):
+    global SURPRISES
+    SURPRISES = bool(on)
+
+
 FAILURES = False          # Settings option: engines cut out for a moment mid-flight (always on in the Moon Mission)
 
 
@@ -180,12 +261,29 @@ def respawn(lv: Level, n: int, rng: np.random.Generator):
 def make_level(n: int, rng: np.random.Generator) -> Level:
     lv = Level(name=LEVEL_NAMES.get(n, "?"))
     _make(n, lv, rng)
+    if SURPRISES and n < 13 and rng.random() < 0.5:
+        rng.choice(CURVEBALLS + (_switch,))(rng, lv)
     _failure(rng, lv)
     return lv
 
 
 def _make(n, lv, rng):
-    if n == 12:
+    if n == 14:
+        # the finale: any earlier level's layout, and partway through the flight something switches
+        base = int(rng.integers(2, 13))
+        _make(base, lv, rng)
+        lv.twist = LEVEL_NAMES[base]
+        if rng.random() < 0.5:
+            rng.choice(CURVEBALLS)(rng, lv)
+        _switch(rng, lv)
+    elif n == 13:
+        # one or two surprises about the rocket itself, on an ordinary layout
+        _pad(rng, lv, rng.uniform(2.5, 3.5))
+        _spawn(rng, lv)
+        _blocks(rng, lv, int(rng.integers(0, 3)))
+        for f in rng.choice(CURVEBALLS, size=int(rng.integers(1, 3)), replace=False):
+            f(rng, lv)
+    elif n == 12:
         _mission(rng, lv)
     elif n == 1:
         _pad(rng, lv, 4.0, (1.0, 4.0))

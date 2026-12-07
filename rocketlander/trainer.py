@@ -221,7 +221,7 @@ class Trainer:
             if why:
                 log(f"SAC's saved critics couldn't be used ({why}), so they start fresh. The brain itself is kept.")
         self.learner = None       # on an Apple Silicon Mac the learning maths runs on its GPU with MLX
-        if device == "cpu" and mlx and self.method == "ppo":
+        if device == "cpu" and mlx and self.method == "ppo" and not self.agent.pred:   # MLX has no prediction head yet
             ok, why = mlxlearn.available()
             if ok:
                 self.learner = mlxlearn.MlxLearner(self.agent)

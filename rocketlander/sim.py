@@ -5,6 +5,7 @@ Rocket angle 0 means upright, positive means tilted counter-clockwise.
 """
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
 
@@ -156,6 +157,24 @@ class Level:
         return (self.pad_x - self.pad_w / 2, top - PAD_THICK, self.pad_x + self.pad_w / 2, top)
 
 
+@functools.cache
+def _lines(ny, nx):
+    """Index maps that line up every column, row and both diagonals of an (ny, nx) grid along axis 0 (-1 = off grid)."""
+    flat = np.arange(ny * nx).reshape(ny, nx)
+    y, c = np.indices((ny, nx + ny - 1))
+    diag = lambda x: np.where((x >= 0) & (x < nx), y * nx + x, -1)
+    return flat, flat.T, diag(c - (ny - 1) + y), diag(c - y)   # down, right, down-right, down-left
+
+
+def _sweep(d, idx, c, rev):
+    """Relax whole straight lines at once: d[i] = min over k <= i of d[k] + (c[i] - c[k]), c = running edge cost.
+    d is the flat grid plus one last inf cell, which the off-grid (-1) entries of idx point at."""
+    v = d[idx][::-1] if rev else d[idx]
+    v = np.minimum(v, np.minimum.accumulate(v - c, axis=0) + c)
+    d[idx] = v[::-1] if rev else v
+    d[-1] = np.inf
+
+
 class RouteMap:
     """Shortest route distance to the pad around obstacles (a cost-weighted distance field)."""
 
@@ -223,18 +242,24 @@ class RouteMap:
                  for dy, dx, step in shifts]
         dp = np.pad(d, 1, constant_values=np.inf)
         inner = dp[1:-1, 1:-1]
-        tmp = np.empty_like(d)
-        for _ in range(4 * (nx + ny)):    # enough sweeps for the longest detour, stops early once settled
-            before = inner.copy()
-            for oy, ox, wgt in edges:
-                np.add(dp[oy:oy + ny, ox:ox + nx], wgt, out=tmp)
-                np.minimum(inner, tmp, out=inner)
-            if np.array_equal(before, inner):
-                break
-        d = inner.copy()
+        # each line is relaxed end to end in one go, both ways; a few rounds settle the routes that turn
+        flat = np.append(d.ravel(), np.inf)
+        w = [np.append(e[2].ravel(), 0.0) for e in edges]
+        runs = []
+        for idx, f, r in zip(_lines(ny, nx), (0, 2, 4, 5), (1, 3, 7, 6)):
+            runs += [(idx, w[f][idx].cumsum(0), False), (idx, w[r][idx][::-1].cumsum(0), True)]
+        for _ in range(4 * (nx + ny)):
+            before = flat.copy()
+            for run in runs:
+                _sweep(flat, *run)
+            with np.errstate(invalid="ignore"):
+                if not (before - flat > 1e-9).any():    # running sums can wobble the last bit, so not exact equality
+                    break
+        d = flat[:-1].reshape(ny, nx)
+        inner[...] = d
         # route arrow: follow the cheapest next cell a few steps ahead and point at it
         cands = np.stack([dp[oy:oy + ny, ox:ox + nx] + wgt for oy, ox, wgt in edges])
-        best = np.argmin(cands, axis=0)
+        best = np.argmin(cands.round(6), axis=0)   # rounded so equally short ways tie however the sums ran
         offs = np.array([(dy, dx) for dy, dx, _ in shifts])
         iy, ix = np.indices((ny, nx))
         par_y = np.clip(iy + offs[best, 0], 0, ny - 1)

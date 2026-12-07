@@ -20,6 +20,7 @@ DEFAULTS = {
     "surprises": False,          # half of all flights get a curveball (weak engine, tumble, leak) or a mid-flight switch
     "map_size": 1.0,             # world is this many times wider and taller than 20 x 30 m (sim.MAP_SIZES)
     "fullscreen": False,         # F11 switches
+    "dark": False,               # dark mode (Mission Control colours) instead of Paper Lab
 }
 
 

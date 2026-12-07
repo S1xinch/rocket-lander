@@ -23,8 +23,8 @@ from .backend import get_xp, gpu_status, gpu_works, save_json, save_npz, to_host
 from .batch import RESULT_NAMES, TIMEOUT, BatchSim
 from .es import CLEAN, ES
 from .sac import SAC
-from . import sim
-from .sim import ACT_DIM, NEW_INPUTS, OBS_DIM, RouteMap
+from . import levels, sim
+from .sim import ACT_DIM, NEW_INPUTS, OBS_DIM, Level, RouteMap
 
 TOP_LEVEL = max(LEVEL_NAMES)
 PASS_RATE = {1: 0.7, 2: 0.7, 3: 0.7, 4: 0.7, 5: 0.6, 6: 0.6, 7: 0.6, 8: 0.6, 9: 0.6, 10: 0.6, 11: 0.6, 12: 0.5, 13: 0.5, 14: 0.5}
@@ -51,6 +51,7 @@ MLX_TRIAL_CPU_ROUND = 2   # on a Mac, learning round 2 runs on the CPU and round
 FOCUS_SHARE = 0.8         # drilling one level: the rest of the flights keep the other levels from being forgotten
 WEAK_FLOOR = 0.05         # a mastered level still gets a little practice
 focus_level = 0           # Training Replay's "Train on this level"; 0 = normal training
+sandbox = None            # the Sandbox tab's scenario to drill (a Level), flown as level 0
 
 
 # ---------------------------------------------------------------- rollouts
@@ -70,6 +71,8 @@ class EnvSet:
     def pick(self):
         if focus_level and self.rng.random() < FOCUS_SHARE:
             return focus_level
+        if sandbox and self.rng.random() < FOCUS_SHARE:
+            return 0
         # half the flights practise the newest level; the rest go to unlocked levels, more to the ones it fails most
         if self.max_level < TOP_LEVEL and self.rng.random() < 0.5:
             return self.max_level
@@ -90,6 +93,15 @@ class EnvSet:
     def choose(self):
         n = self.pick()
         pool = self.pool[n]
+        if n == 0:                 # the Sandbox scenario: one layout, flown from the start spot it was given
+            if not pool:
+                pool.append((sandbox, RouteMap()))
+            lv = copy.deepcopy(pool[0][0])
+            spot = lv.spawn, lv.spawn_v, lv.spawn_angle
+            respawn(lv, n, self.rng)   # engine failures and, if Settings ask, random start spots
+            if not levels.RANDOM_SPAWN:
+                lv.spawn, lv.spawn_v, lv.spawn_angle = spot
+            return lv, pool[0][1], 0
         if len(pool) < POOL_SIZE or self.rng.random() < POOL_REFRESH:
             entry = (make_level(n, self.rng), RouteMap())
             if len(pool) < POOL_SIZE:
@@ -143,8 +155,9 @@ def apply_options(options):
     set_random_spawn(options.get("random_spawn", False))
     set_engine_failures(options.get("engine_failures", False))
     set_surprises(options.get("surprises", False))
-    global focus_level
+    global focus_level, sandbox
     focus_level = int(options.get("focus_level", 0))
+    sandbox = Level(**options["sandbox"]) if options.get("sandbox") else None
 
 
 def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
@@ -220,7 +233,8 @@ class Trainer:
         self.window = max(PASS_WINDOW, self.rockets() // (CLEAN if self.method == "es" else 1))
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=self.window))
         for k, v in self.progress["hist"].items():
-            self.hist[int(k)].extend(v)
+            if k != "0":           # an old Sandbox scenario's results say nothing about the next one
+                self.hist[int(k)].extend(v)
         self.workers = []
         self.local_envs = None
         self.sps = 0.0

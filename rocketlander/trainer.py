@@ -48,6 +48,9 @@ POOL_SIZE = 64            # ready-made layouts kept per level, each with its rou
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
 MLX_TRIAL_CPU_ROUND = 2   # on a Mac, learning round 2 runs on the CPU and round 3 on the GPU, to compare speeds
+FOCUS_SHARE = 0.8         # drilling one level: the rest of the flights keep the other levels from being forgotten
+WEAK_FLOOR = 0.05         # a mastered level still gets a little practice
+focus_level = 0           # Training Replay's "Train on this level"; 0 = normal training
 
 
 # ---------------------------------------------------------------- rollouts
@@ -60,14 +63,18 @@ class EnvSet:
         self.xp = xp
         self.sim = BatchSim(n, xp)
         self.levels = [0] * n
+        self.rates = {}                              # level -> recent landing rate, set by the trainer
         self.pool = collections.defaultdict(list)    # level -> [(layout, route map)]
         self.reset_many(range(n))
 
     def pick(self):
-        # half the flights practise the newest level; once the last one is unlocked, every level gets an equal turn
+        if focus_level and self.rng.random() < FOCUS_SHARE:
+            return focus_level
+        # half the flights practise the newest level; the rest go to unlocked levels, more to the ones it fails most
         if self.max_level < TOP_LEVEL and self.rng.random() < 0.5:
             return self.max_level
-        return int(self.rng.integers(1, self.max_level + 1))
+        w = np.array([1.0 - self.rates.get(n, 0.0) + WEAK_FLOOR for n in range(1, self.max_level + 1)])
+        return int(self.rng.choice(self.max_level, p=w / w.sum())) + 1
 
     def reset_many(self, idxs):
         """New episodes. Layouts come from a pool so their route maps (the slow part) get reused;
@@ -136,6 +143,8 @@ def apply_options(options):
     set_random_spawn(options.get("random_spawn", False))
     set_engine_failures(options.get("engine_failures", False))
     set_surprises(options.get("surprises", False))
+    global focus_level
+    focus_level = int(options.get("focus_level", 0))
 
 
 def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
@@ -146,10 +155,10 @@ def _worker(conn, n_envs, seed, hidden=DEFAULT_HIDDEN, options=None):
         msg = conn.recv()
         if msg is None:
             break
-        params, max_level, n_steps = msg
+        params, max_level, rates, n_steps = msg
         for p, q in zip(agent.all_params(), params):
             p[...] = q
-        envs.max_level = max_level
+        envs.max_level, envs.rates = max_level, rates
         conn.send(envs.rollout(agent, n_steps))
 
 
@@ -246,6 +255,11 @@ class Trainer:
     def rates(self):
         return {str(k): round(float(np.mean(v)), 3) for k, v in sorted(self.hist.items()) if len(v)}
 
+    def steer(self, envs):
+        """Tell a batch of rockets which levels are unlocked and how well each is going."""
+        envs.max_level = self.progress["level"]
+        envs.rates = {int(k): v for k, v in self.rates().items()}
+
     def rockets(self):
         """How many rockets fly at once."""
         if self.method == "es":
@@ -288,15 +302,14 @@ class Trainer:
         self.workers = []
 
     def collect(self):
-        level = self.progress["level"]
         if not self.workers:
-            self.local_envs.max_level = level
+            self.steer(self.local_envs)
             steps = GPU_ROLLOUT_STEPS if self.device == "gpu" else ROLLOUT_STEPS
             batch, eps = self.local_envs.rollout(self.agent, steps)
             return batch, eps
         params = [p.copy() for p in self.agent.all_params()]
         for _, conn in self.workers:
-            conn.send((params, level, ROLLOUT_STEPS))
+            conn.send((params, self.progress["level"], {int(k): v for k, v in self.rates().items()}, ROLLOUT_STEPS))
         parts, eps = [], []
         for _, conn in self.workers:
             b, e = conn.recv()
@@ -314,7 +327,7 @@ class Trainer:
             stats = self.learn_ppo(batch)
             n = len(batch["obs"])
         else:
-            self.local_envs.max_level = p["level"]
+            self.steer(self.local_envs)
             if self.es:
                 n, episodes, stats = self.es.train(self.local_envs)
             else:

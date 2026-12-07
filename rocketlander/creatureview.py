@@ -263,10 +263,12 @@ class CreatureScreen:
             return True
         return False
 
+    def brain_open(self):
+        return self.mode != "build" and self.show_brain and bool(self.replay)
+
     def mouse_down(self, pos, button):
         if self.mode != "build" and self.show_brain:
-            self.brain_view.click()
-            return
+            return                        # the brain view handles its own clicks
         if self.mode != "build" or not self.area.collidepoint(pos) or not self.editable():
             return
         if button == 3 or self.tool == "delete":

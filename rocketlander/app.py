@@ -2,7 +2,7 @@
 
 Screens:
   Watch            the trained AI flying random levels, many rockets at once
-  Training Replay  the AI's saved checkpoints from bad to good, like the video
+  Training Replay  the AI's saved checkpoints from bad to good, or drill the brain on one level
   Sandbox          drag the pad, draw obstacles, change wind, watch the AI adapt
   Creatures        build a creature from joints, bones and muscles and watch it evolve
   Settings         update checks, number of rockets, speed, display options
@@ -112,6 +112,7 @@ class App:
         except (pygame.error, FileNotFoundError):
             pass
         self.cfg = settings.load()
+        self.focus_level = 0         # Training Replay's "Train on this level"; lasts until the app closes
         trainer.apply_options(self.train_options())
         self.selftest = selftest
         self.open_window()
@@ -238,7 +239,7 @@ class App:
     def train_options(self):
         return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False),
                 "map_size": self.cfg.get("map_size", 1.0), "engine_failures": self.cfg.get("engine_failures", False),
-                "surprises": self.cfg.get("surprises", False)}
+                "surprises": self.cfg.get("surprises", False), "focus_level": self.focus_level}
 
     def wanted_setup(self):
         return self.cfg.get("train_method", "ppo"), tuple(self.train_options().items()), self.device()
@@ -380,7 +381,9 @@ class App:
 
     def new_train_round(self):
         n = self.train_level()
-        if n == trainer.TOP_LEVEL:      # last level unlocked: show a random level each round, like training does
+        if self.focus_level:
+            n = self.focus_level
+        elif n == trainer.TOP_LEVEL:      # last level unlocked: show a random level each round, like training does
             n = int(self.rng.integers(1, n + 1))
         self.train_view_level = n
         base = int(self.rng.integers(1 << 30))
@@ -473,18 +476,30 @@ class App:
         self.replay_policies = {}
         self.new_replay_batch()
 
+    def focusing(self):
+        return self.focus_level == self.replay_level_n
+
+    def toggle_focus(self):
+        """Train the shared brain mostly on the level shown, or go back to normal training."""
+        self.focus_level = 0 if self.focusing() else self.replay_level_n
+        if self.focus_level or self.training():
+            self.stop_training(wait=True)
+            self.start_training()
+        self.start_replay()
+
     def replay_policy(self, idx):
         if idx not in self.replay_policies:
             self.replay_policies[idx] = NumpyPolicy(self.ckpts[idx])
         return self.replay_policies[idx]
 
     def new_replay_batch(self):
-        if not self.ckpts:
+        if self.focusing():         # drilling this level: show the brain as it is now, not old snapshots
+            pol, seed = self.policy, int(self.rng.integers(1 << 30))
+        elif not self.ckpts:
             self.flyers = []
             return
-        idx = min(self.replay_idx, len(self.ckpts) - 1)
-        pol = self.replay_policy(idx)
-        seed = self.replay_seed
+        else:
+            pol, seed = self.replay_policy(min(self.replay_idx, len(self.ckpts) - 1)), self.replay_seed
 
         def place(lv, r2):
             lv.spawn = (float(np.clip(lv.spawn[0] + r2.uniform(-3, 3) * sim.MAP, 2.5, sim.W - 2.5)), lv.spawn[1])
@@ -506,6 +521,8 @@ class App:
                 self.new_replay_batch()
 
     def replay_meta(self):
+        if self.focusing():
+            return self.brain_meta()
         if not self.ckpts:
             return {}
         return self.replay_policy(min(self.replay_idx, len(self.ckpts) - 1)).meta
@@ -917,6 +934,9 @@ class App:
                 btns.append(Button((x0 + bw // 2 + 4, y, bw // 2 - 4, 32), "Skip ahead",
                                    lambda: (setattr(self, "replay_idx", min(self.replay_idx + 5, len(self.ckpts) - 1)),
                                             self.new_replay_batch())))
+                btns.append(Button((x0, y + 40, bw, 32),
+                                   lambda: "Training on this level (click to stop)" if self.focusing()
+                                   else "Train the brain on this level", self.toggle_focus, toggle=self.focusing))
         elif self.screen_name == "sandbox":
             y = TOP_H + 250
             btns.append(Button((x0, y, bw, 34), "Launch rocket", self.launch))
@@ -1070,6 +1090,8 @@ class App:
             status = self.train_status
             if self.training() and self.train_sps:
                 status += f", {self.train_sps:,.0f} steps/s"
+            if self.training() and self.focus_level:
+                status += f", drilling level {self.focus_level}"
             for i, chunk in enumerate(self.wrap(status, PANEL_W - 32)):
                 self.text(chunk, (x0, TOP_H + 106 + i * 20), color=MUTED)
             yy = TOP_H + 152
@@ -1151,7 +1173,13 @@ class App:
         elif name == "replay":
             m = self.replay_meta()
             self.text("Training Replay", (x0, y), self.f_med)
-            if self.ckpts:
+            if self.focusing():
+                rate = m.get("rates", {}).get(str(self.replay_level_n))
+                self.text("Drilling this level with the latest brain", (x0, y + 30))
+                self.text(f"Landing rate here: {rate * 100:.0f}%" if rate is not None else "Landing rate here: -",
+                          (x0, y + 52))
+                self.text(self.train_status[:44], (x0, y + 74), color=MUTED)
+            elif self.ckpts:
                 self.text(f"Checkpoint {self.replay_idx + 1} of {len(self.ckpts)}", (x0, y + 30))
                 self.text(f"Trained for {m.get('timesteps', 0):,} steps", (x0, y + 52))
                 self.text(f"Curriculum level reached: {m.get('level', '?')}", (x0, y + 74))

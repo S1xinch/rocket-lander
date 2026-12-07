@@ -183,7 +183,7 @@ class RouteMap:
         self.ny, self.nx = int(H / GRID), int((width or W) / GRID)
         ys = (np.arange(self.ny) + 0.5) * GRID
         xs = x0 + (np.arange(self.nx) + 0.5) * GRID
-        self.cx, self.cy = np.meshgrid(xs, ys)
+        self.cx, self.cy = np.meshgrid(xs, ys, copy=False)   # read-only views, no grid-sized copies
         self.dist = None
         self.key = None
         self.cache = {}       # a moving pad keeps revisiting the same spots
@@ -274,9 +274,9 @@ class RouteMap:
         n = np.hypot(vx, vy)
         vx = np.where(n > 0, vx / np.maximum(n, 1e-9), 0.0)
         vy = np.where(n > 0, vy / np.maximum(n, 1e-9), -1.0)
-        self.dir = np.stack([vx, vy], axis=-1)
+        self.dir = np.stack([vx, vy], axis=-1).astype(np.float32)   # float32 halves the memory of every kept map
         d[~np.isfinite(d)] = d[np.isfinite(d)].max() + 50
-        self.dist = d
+        self.dist = d.astype(np.float32)
         if len(self.cache) > 16:
             self.cache.clear()
         self.cache[key] = (self.dist, self.dir)
@@ -286,9 +286,9 @@ class RouteMap:
         fy = min(max(y / GRID - 0.5, 0), self.ny - 1.001)
         j, i = int(fx), int(fy)
         tx, ty = fx - j, fy - i
-        d = self.dist
-        val = ((1 - tx) * (1 - ty) * d[i, j] + tx * (1 - ty) * d[i, j + 1] +
-               (1 - tx) * ty * d[i + 1, j] + tx * ty * d[i + 1, j + 1])
+        d = self.dist[i:i + 2, j:j + 2].astype(float)    # float64 maths like the batch sim, not float32
+        val = ((1 - tx) * (1 - ty) * d[0, 0] + tx * (1 - ty) * d[0, 1] +
+               (1 - tx) * ty * d[1, 0] + tx * ty * d[1, 1])
         di = self.dir[int(round(fy)), int(round(fx))]
         return float(val), float(di[0]), float(di[1])
 

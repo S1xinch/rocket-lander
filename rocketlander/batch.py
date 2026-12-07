@@ -58,8 +58,8 @@ class BatchSim:
         self.blocks = xp.tile(self.FAR, (n, self.k_max, 1))
         self.valid = xp.zeros((n, self.k_max), dtype=bool)
         ny, nx = self.routes[0].ny, self.routes[0].nx
-        self.dist = xp.zeros((n, ny, nx))
-        self.dir = xp.zeros((n, ny, nx, 2))
+        self.dist = xp.zeros((n, ny, nx), dtype=np.float32)    # route maps are float32 (half the GPU memory)
+        self.dir = xp.zeros((n, ny, nx, 2), dtype=np.float32)
         self.idx = xp.arange(n)
 
     # ---------------------------------------------------------------- levels

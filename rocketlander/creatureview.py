@@ -14,19 +14,9 @@ from . import evolver
 from .brainview import BrainView
 from .creatures import (BRAINS, MAX_JOINTS, MIN_LEN, MUSCLE_RANGE, PRESETS, TASKS, WORLDS, Body, input_names,
                         layer_sizes, make_world, n_genes, n_shape, random_genomes)
+from .theme import T
 from .trainer import stop_background
 
-INK = (33, 37, 45)
-MUTED = (110, 116, 128)
-LINE = (210, 214, 222)
-GREEN = (30, 160, 90)
-RED = (210, 60, 50)
-ACCENT = (30, 90, 200)
-BONE = (45, 48, 56)
-GROUND = (226, 230, 236)
-GHOST = (196, 200, 208)
-WING = (40, 110, 190)
-WATER = (205, 225, 245)
 
 BUILD_SCALE = 80          # pixels per metre in the editor
 EVOLVE_SCALE = 55
@@ -508,12 +498,12 @@ class CreatureScreen:
         text("Creatures", (x0, y0), app.f_med)
         y = y0 + 80
         if self.mode == "build":
-            text("Tools (right-click deletes)", (x0, y + 6), color=MUTED)
+            text("Tools (right-click deletes)", (x0, y + 6), color=T.muted)
             yy = y0 + 182
             for chunk in app.wrap(TOOL_HELP[self.tool], bw)[:3]:
-                text(chunk, (x0, yy), color=MUTED)
+                text(chunk, (x0, yy), color=T.muted)
                 yy += 20
-            text("Start from", (x0, y0 + 254), color=MUTED)
+            text("Start from", (x0, y0 + 254), color=T.muted)
             b = self.body
             yy = y0 + 380
             text(f"{len(b.joints)} joints, {len(b.bones)} bones, {len(b.wings)} wings, {len(b.muscles)} muscles",
@@ -522,39 +512,39 @@ class CreatureScreen:
             msgs = [m for m in (self.status, self.note) if m]
             for m in msgs:
                 for chunk in app.wrap(m, bw):
-                    text(chunk, (x0, yy), color=MUTED)
+                    text(chunk, (x0, yy), color=T.muted)
                     yy += 20
             yy += 8
             for chunk in app.wrap("Bones keep their length. Muscles are what the brain controls: it stretches and "
                                   "shortens each one by up to 35%. Wings are bones the air pushes on. A creature "
                                   "needs joints touching the ground to push off. Changing the body starts evolution "
                                   "over.", bw):
-                text(chunk, (x0, yy), color=MUTED)
+                text(chunk, (x0, yy), color=T.muted)
                 yy += 20
             return
         if self.mode == "gallery":
-            text("Saved creatures. Click one to replay it.", (x0, y + 6), color=MUTED)
+            text("Saved creatures. Click one to replay it.", (x0, y + 6), color=T.muted)
             if not self.items:
                 yy = y0 + 116
                 for chunk in app.wrap("Nothing saved yet. In Evolve, press Save best to gallery to keep a creature "
                                       "you like.", bw):
-                    text(chunk, (x0, yy), color=MUTED)
+                    text(chunk, (x0, yy), color=T.muted)
                     yy += 20
             elif len(self.items) > GALLERY_ROWS:
                 text(f"Showing the newest {GALLERY_ROWS} of {len(self.items)}.",
-                     (x0, y0 + 110 + GALLERY_ROWS * 34), color=MUTED)
+                     (x0, y0 + 110 + GALLERY_ROWS * 34), color=T.muted)
             if self.note:
                 for i, chunk in enumerate(app.wrap(self.note, bw)[:2]):
-                    text(chunk, (x0, self.app_h() - 96 + i * 18), color=MUTED)
+                    text(chunk, (x0, self.app_h() - 96 + i * 18), color=T.muted)
             return
         t = self.task()
         status = self.status or "Not evolving"
         for i, chunk in enumerate(app.wrap(status, bw)[:2]):
-            text(chunk, (x0, y0 + 156 + i * 18), color=MUTED)
-        text("Task", (x0, y0 + 196), color=MUTED)
+            text(chunk, (x0, y0 + 156 + i * 18), color=T.muted)
+        text("Task", (x0, y0 + 196), color=T.muted)
         yy = y0 + 290
         for chunk in app.wrap(t.goal, bw)[:2]:
-            text(chunk, (x0, yy), color=MUTED)
+            text(chunk, (x0, yy), color=T.muted)
             yy += 18
         rows = [("World", f"{WORLDS[self.world][0]}, {WORLDS[self.world][1]:g} m/s²"),
                 ("Population", f"{self.pop:,}"), ("Brain", self.brain_label())]
@@ -569,35 +559,35 @@ class CreatureScreen:
                 ("Best ever", f"{info['best_ever']:.2f} {t.score}" if hist else "-"),
                 ("Latest best / average", f"{hist[-1][0]:.2f} / {hist[-1][1]:.2f}" if hist else "-")]
         for label, val in rows:
-            text(label, (x0, yy), color=MUTED)
+            text(label, (x0, yy), color=T.muted)
             text(val, (x0 + bw, yy), anchor="topright")
             yy += 22
         chart = pygame.Rect(x0, yy + 8, bw, 70)
         self.draw_chart(chart, hist)
         yy = chart.bottom + 8
         for chunk in app.wrap(self.note, bw)[:2] if self.note else []:
-            text(chunk, (x0, yy), color=MUTED)
+            text(chunk, (x0, yy), color=T.muted)
             yy += 18
 
     def draw_chart(self, rect, hist):
         scr = self.app.screen
-        pygame.draw.rect(scr, (255, 255, 255), rect)
-        pygame.draw.rect(scr, LINE, rect, 1)
+        pygame.draw.rect(scr, T.world, rect)
+        pygame.draw.rect(scr, T.line, rect, 1)
         if len(hist) < 2:
-            self.app.text("Best (green) and average (grey)", (rect.x + 8, rect.y + 8), color=MUTED)
+            self.app.text("Best (green) and average (grey)", (rect.x + 8, rect.y + 8), color=T.muted)
             return
         h = np.array(hist[-400:])
         lo, hi = min(0.0, float(h.min())), max(0.1, float(h.max()))
-        for col, series in ((GHOST, h[:, 1]), (GREEN, h[:, 0])):
+        for col, series in ((T.ghost, h[:, 1]), (T.ok, h[:, 0])):
             pts = [(rect.x + 4 + i * (rect.w - 8) / (len(series) - 1),
                     rect.bottom - 4 - (v - lo) / (hi - lo) * (rect.h - 8)) for i, v in enumerate(series)]
             pygame.draw.lines(scr, col, False, pts, 2)
-        self.app.text(f"{hi:.1f}", (rect.x + 6, rect.y + 4), color=MUTED)
+        self.app.text(f"{hi:.1f}", (rect.x + 6, rect.y + 4), color=T.muted)
 
     # ------------------------------------------------------------ drawing
     def draw(self, scr, area, mouse):
         self.area = area
-        pygame.draw.rect(scr, (255, 255, 255), area)
+        pygame.draw.rect(scr, T.world, area)
         if self.mode == "build":
             self.draw_build(scr, mouse)
         elif self.show_brain and self.replay:
@@ -613,20 +603,20 @@ class CreatureScreen:
         b = body or self.body
         for i, (a, c) in enumerate(b.muscles):
             if ghost:
-                col = GHOST
+                col = T.ghost
             else:
                 k = 0.5 if act is None else 0.5 - 0.5 * float(act[i])     # brighter red when contracting
                 col = (int(235 - 40 * k), int(150 - 110 * k), int(150 - 110 * k))
             pygame.draw.line(scr, col, pts[a], pts[c], 4 if not ghost else 2)
         for a, c in b.bones:
-            pygame.draw.line(scr, GHOST if ghost else BONE, pts[a], pts[c], 5 if not ghost else 2)
+            pygame.draw.line(scr, T.ghost if ghost else T.bone, pts[a], pts[c], 5 if not ghost else 2)
         for a, c in b.wings:
-            pygame.draw.line(scr, GHOST if ghost else WING, pts[a], pts[c], 8 if not ghost else 3)
+            pygame.draw.line(scr, T.ghost if ghost else T.wing, pts[a], pts[c], 8 if not ghost else 3)
         if joints:
             for i, p in enumerate(pts):
                 r = 3 if ghost else 6
-                pygame.draw.circle(scr, (255, 255, 255), p, r)
-                pygame.draw.circle(scr, GHOST if ghost else (ACCENT if i == self.sel else INK), p, r, 2)
+                pygame.draw.circle(scr, T.joint, p, r)
+                pygame.draw.circle(scr, T.ghost if ghost else (T.accent if i == self.sel else T.ink), p, r, 2)
 
     def draw_build(self, scr, mouse):
         a = self.area
@@ -634,29 +624,29 @@ class CreatureScreen:
         for i in range(-2, 40):
             x = self.b2s(i * 0.5, 0)[0]
             if a.x <= x <= a.right:
-                pygame.draw.line(scr, (240, 242, 246), (x, a.y), (x, gy0))
+                pygame.draw.line(scr, T.grid, (x, a.y), (x, gy0))
         for i in range(0, 20):
             y = self.b2s(0, i * 0.5)[1]
             if y > a.y:
-                pygame.draw.line(scr, (240, 242, 246), (a.x, y), (a.right, y))
-        pygame.draw.rect(scr, GROUND, (a.x, gy0, a.w, a.bottom - gy0))
-        pygame.draw.line(scr, MUTED, (a.x, gy0), (a.right, gy0), 2)
+                pygame.draw.line(scr, T.grid, (a.x, y), (a.right, y))
+        pygame.draw.rect(scr, T.ground, (a.x, gy0, a.w, a.bottom - gy0))
+        pygame.draw.line(scr, T.muted, (a.x, gy0), (a.right, gy0), 2)
         pts = [self.b2s(x, y) for x, y in self.body.joints]
         if self.sel is not None and self.tool in ("bone", "muscle") and a.collidepoint(mouse):
-            pygame.draw.line(scr, ACCENT, pts[self.sel], self.b2s(*self.s2b(*mouse)), 1)
+            pygame.draw.line(scr, T.accent, pts[self.sel], self.b2s(*self.s2b(*mouse)), 1)
         self.draw_body(scr, pts)
         app = self.app
         app.text("Build your creature. Ground is the grey strip; it will be dropped onto it.", (a.x + 16, a.y + 14),
-                 color=MUTED)
+                 color=T.muted)
         problem = self.body.problems()
-        msg, col = (problem, RED) if problem else ("Ready. Switch to Evolve to start.", GREEN)
+        msg, col = (problem, T.fail) if problem else ("Ready. Switch to Evolve to start.", T.ok)
         app.text(msg, (a.x + 16, a.bottom - 34), color=col)
 
     def draw_evolve(self, scr):
         a, app, r = self.area, self.app, self.replay
         if not r:
             msg = self.body.problems() if self.mode == "evolve" else "Pick a saved creature on the right."
-            app.text(msg or "", (a.x + 16, a.y + 14), color=RED if self.mode == "evolve" else MUTED)
+            app.text(msg or "", (a.x + 16, a.y + 14), color=T.fail if self.mode == "evolve" else T.muted)
             return
         t = r["task"]
         w = r["world"]
@@ -677,17 +667,17 @@ class CreatureScreen:
         poly = [s(x, y) for x, y in zip(gxs, gys)]
         if t.water:
             top = max(a.y, s(0, t.water)[1])
-            pygame.draw.rect(scr, WATER, (a.x, top, a.w, a.bottom - top))
-        pygame.draw.polygon(scr, GROUND, poly + [(poly[-1][0], a.bottom), (poly[0][0], a.bottom)])
-        pygame.draw.lines(scr, MUTED, False, poly, 2)
+            pygame.draw.rect(scr, T.sea, (a.x, top, a.w, a.bottom - top))
+        pygame.draw.polygon(scr, T.ground, poly + [(poly[-1][0], a.bottom), (poly[0][0], a.bottom)])
+        pygame.draw.lines(scr, T.muted, False, poly, 2)
         for m in range(math.ceil(x_lo), int(x_hi) + 1):
             gx, gy = s(m, float(np.interp(m, t.xs, t.ys)))
             big = m % 5 == 0
-            pygame.draw.line(scr, MUTED, (gx, gy), (gx, gy + (10 if big else 5)), 1)
+            pygame.draw.line(scr, T.muted, (gx, gy), (gx, gy + (10 if big else 5)), 1)
             if big:
-                app.text(f"{m} m", (gx, gy + 12), color=MUTED, anchor="midtop")
+                app.text(f"{m} m", (gx, gy + 12), color=T.muted, anchor="midtop")
         start = s(0, 0)
-        pygame.draw.line(scr, ACCENT, (start[0], start[1] - 200), start, 1)
+        pygame.draw.line(scr, T.accent, (start[0], start[1] - 200), start, 1)
         for i in range(w.n - 1, -1, -1):
             pts = [s(x, y) for x, y in p[i]]
             self.draw_body(scr, pts, act=w.act[i], ghost=i > 0, joints=i == 0, body=r["body"])
@@ -707,4 +697,4 @@ class CreatureScreen:
             label, now = "distance", float(w.com()[0, 0] - w.com0[0, 0])
         app.text(f"{t.name} on {r['place']}  {w.t:4.1f} / {t.seconds:.0f} s   leader {label} {now:.2f} m",
                  (a.x + 16, a.y + 42),
-                 color=MUTED)
+                 color=T.muted)

@@ -32,6 +32,8 @@ from .levels import LEVEL_NAMES, make_level, respawn
 from .policy import NumpyPolicy
 from .ppo import DEFAULT_HIDDEN, can_grow
 from . import sim
+from .theme import T
+from . import theme
 from .sim import ACT_DIM, CP_RADIUS, DT, FLIGHT_STEPS, G, N_RAYS, WORLDS, Level, Rocket, RouteMap, ray_distances, engine_out, wind_at
 
 WINDOW = (1000, 820)      # starting window size, and the smallest the layout fits in
@@ -40,39 +42,32 @@ WIN_W, WIN_H = WINDOW     # the window's real size right now; App.layout() keeps
 PANEL_W = 330
 TOP_H = 46
 
-BG = (238, 241, 246)
-GRID_C = (222, 226, 233)
-GRID_DARK = (229, 233, 240)
-OUTSIDE = (226, 230, 237)
-OUTSIDE_DARK = (219, 223, 231)
-INK = (33, 37, 45)
-MUTED = (110, 116, 128)
-YELLOW = (250, 190, 30)
-BLACK = (28, 28, 30)
-GREEN = (30, 160, 90)
-RED = (210, 60, 50)
-PANEL = (250, 251, 253)
-LINE = (210, 214, 222)
-ACCENT = (30, 90, 200)
 METHOD_LABELS = {"ppo": "PPO", "es": "Evolution (slow, experimental)", "sac": "SAC"}
 
 
 # ---------------------------------------------------------------- helpers
 class Button:
-    def __init__(self, rect, label, action, toggle=None):
+    def __init__(self, rect, label, action, toggle=None, tab=False):
         self.rect = pygame.Rect(rect)
         self.label = label
         self.action = action
         self.toggle = toggle          # callable returning bool for on/off look
+        self.tab = tab
 
     def draw(self, surf, font, mouse):
         on = self.toggle() if self.toggle else False
         hover = self.rect.collidepoint(mouse)
-        fill = INK if on else ((228, 232, 240) if hover else (255, 255, 255))
-        pygame.draw.rect(surf, fill, self.rect, border_radius=4)
-        pygame.draw.rect(surf, INK if on else LINE, self.rect, 1, border_radius=4)
         label = self.label() if callable(self.label) else self.label
-        t = font.render(label, True, (255, 255, 255) if on else INK)
+        if self.tab:      # tabs are text with an accent underline, so they don't look like actions
+            t = font.render(label, True, T.ink if on or hover else T.muted)
+            surf.blit(t, t.get_rect(center=self.rect.center))
+            if on:
+                pygame.draw.rect(surf, T.accent, (self.rect.x + 6, TOP_H - 3, self.rect.w - 12, 3))
+            return
+        fill = T.btn_on if on else (T.btn_hover if hover else T.btn)
+        pygame.draw.rect(surf, fill, self.rect, border_radius=3)
+        pygame.draw.rect(surf, T.btn_on if on else T.btn_line, self.rect, 1, border_radius=3)
+        t = font.render(label, True, T.btn_on_text if on else T.ink)
         surf.blit(t, t.get_rect(center=self.rect.center))
 
     def click(self, pos):
@@ -113,6 +108,7 @@ class App:
         except (pygame.error, FileNotFoundError):
             pass
         self.cfg = settings.load()
+        theme.use(self.cfg["dark"])
         self.focus_level = 0         # Training Replay's "Train on this level"; lasts until the app closes
         self.sandbox_train = None    # the Sandbox scenario training drills (a dict of Level fields), same lifetime
         self.sandbox_dirty = False   # edited since training started on it
@@ -120,9 +116,11 @@ class App:
         self.selftest = selftest
         self.open_window()
         self.clock = pygame.time.Clock()
-        self.f_small = pygame.font.SysFont("segoeui,arial,helvetica", 15)
-        self.f_med = pygame.font.SysFont("segoeui,arial,helvetica", 18, bold=True)
-        self.f_huge = pygame.font.SysFont("segoeui,arial,helvetica", 44, bold=True)
+        font = lambda name, size: pygame.font.Font(settings.resource("assets", "fonts", name), size)
+        self.f_small = font("Inter-Regular.otf", 14)
+        self.f_med = font("Inter-SemiBold.otf", 17)
+        self.f_huge = font("InterDisplay-Bold.otf", 46)
+        self.f_mono = font("JetBrainsMono-Bold.ttf", 42)      # dark mode's counter reads like telemetry
         self.rng = np.random.default_rng()
 
         self.brain = settings.brain_dir()
@@ -204,8 +202,14 @@ class App:
         for key, label in names:
             w = self.f_med.size(label)[0] + 28
             self.tabs.append(Button((x, 8, w, 30), label, lambda k=key: self.goto(k),
-                                    toggle=lambda k=key: self.screen_name == k))
+                                    toggle=lambda k=key: self.screen_name == k, tab=True))
             x += w + 8
+
+    def toggle_dark(self):
+        self.cfg["dark"] = not self.cfg["dark"]
+        settings.save(self.cfg)
+        theme.use(self.cfg["dark"])
+        self.stripes = self._make_stripes()
 
     def goto(self, key):
         if self.screen_name in ("train", "brain") and key not in ("train", "brain"):
@@ -761,61 +765,64 @@ class App:
     def _make_stripes(self):
         w, h = WIN_W, WIN_H       # big enough for any obstacle on screen
         s = pygame.Surface((w, h))
-        s.fill(YELLOW)
+        s.fill(T.stripe_a)
         for x in range(-h, w, 22):
-            pygame.draw.polygon(s, BLACK, [(x, h), (x + 11, h), (x + 11 + h, 0), (x + h, 0)])
+            pygame.draw.polygon(s, T.stripe_b, [(x, h), (x + 11, h), (x + 11 + h, 0), (x + h, 0)])
         return s
 
     def draw_world(self):
         scr = self.screen
         area = pygame.Rect(self.ox, self.oy, sim.W * self.scale, sim.H * self.scale)
         view = pygame.Rect(0, area.top, WIN_W - PANEL_W, area.height)
-        pygame.draw.rect(scr, OUTSIDE, view)     # wide screens: the backdrop carries on past the walls
-        pygame.draw.rect(scr, BG, area)
+        pygame.draw.rect(scr, T.outside, view)     # wide screens: the backdrop carries on past the walls
+        pygame.draw.rect(scr, T.world, area)
         step = 2.5
         i0, i1 = math.floor(self.s2w(0, 0)[0] / step), math.ceil(self.s2w(view.right, 0)[0] / step)
-        for i in range(i0, i1):
-            for j in range(int(sim.H / step)):
-                if (i * 7 + j * 3) % 5 == 0:
-                    pygame.draw.rect(scr, GRID_DARK if 0 <= i < sim.W / step else OUTSIDE_DARK, self.world_rect(
-                        (i * step, j * step, (i + 1) * step, (j + 1) * step)).clip(view))
+        if T.stars:            # dark mode: a faint star field, brighter and denser towards the top
+            if getattr(self, "_stars", (None,))[0] != view.size:
+                rng = np.random.default_rng(7)
+                pts = [(rng.random() * view.w, rng.random() ** 1.6 * view.h * 0.75, int(rng.integers(50, 140)))
+                       for _ in range(T.stars)]
+                self._stars = (view.size, pts)
+            for x, y, b in self._stars[1]:
+                scr.set_at((int(view.x + x), int(view.y + y)), (b, b + 6, b + 16))
         for i in range(i0, i1 + 1):
             x, _ = self.w2s(i * step, 0)
-            pygame.draw.line(scr, GRID_C, (x, area.top), (x, area.bottom))
+            pygame.draw.line(scr, T.grid, (x, area.top), (x, area.bottom))
         for j in range(int(sim.H / step) + 1):
             _, y = self.w2s(0, j * step)
-            pygame.draw.line(scr, GRID_C, (view.left, y), (view.right, y))
+            pygame.draw.line(scr, T.grid, (view.left, y), (view.right, y))
         # side posts
         for x in (0, sim.W):
             sx, _ = self.w2s(x, 0)
-            pygame.draw.rect(scr, (150, 158, 170), (sx - 4 if x else sx, area.top, 4, area.height))
+            pygame.draw.rect(scr, T.post, (sx - 4 if x else sx, area.top, 4, area.height))
         lv = self.level
         live = next((f.rocket for f in self.flyers if not f.rocket.done), None)
         t = (live.steps if live else 0) * DT
         if lv.bob_amp:   # sea: water along the bottom and the barge's hull down into it
-            pygame.draw.rect(scr, (120, 165, 215), self.world_rect((0, 0, sim.W, 0.5)))
+            pygame.draw.rect(scr, T.water, self.world_rect((0, 0, sim.W, 0.5)))
             px0, py0, px1, _ = lv.pad_rect()
             if py0 > 0.5:
-                pygame.draw.rect(scr, (90, 96, 108), self.world_rect((px0 + 0.2, 0.3, px1 - 0.2, py0)))
+                pygame.draw.rect(scr, T.hull, self.world_rect((px0 + 0.2, 0.3, px1 - 0.2, py0)))
         for r in lv.obstacles:
             rect = self.world_rect(r)
             if r == lv.moon:
                 self.draw_moon(rect)
                 continue
             scr.blit(self.stripes, rect.topleft, pygame.Rect(0, 0, rect.w, rect.h))
-            pygame.draw.rect(scr, (70, 70, 74), rect, 1)
+            pygame.draw.rect(scr, T.block_edge, rect, 1)
         # pad
         pr = self.world_rect(lv.pad_rect())
-        pygame.draw.rect(scr, (180, 184, 192), pr.move(0, 3))
-        pygame.draw.rect(scr, (45, 48, 56), pr)
+        pygame.draw.rect(scr, T.pad_shadow, pr.move(0, 3))
+        pygame.draw.rect(scr, T.pad, pr)
         n = max(2, int(pr.w / 18))
         for k in range(n):
             cx = pr.left + (k + 0.5) * pr.w / n
-            pygame.draw.rect(scr, YELLOW, (cx - 4, pr.top + 3, 8, 4))
+            pygame.draw.rect(scr, T.pad_light, (cx - 4, pr.top + 3, 8, 4))
         if lv.checkpoint:      # blue ring until the rocket has been over the Moon, green after
             done = live is not None and not live.cp_left
             c = self.w2s(*lv.checkpoint)
-            pygame.draw.circle(scr, (60, 170, 90) if done else (70, 130, 220), c, int(CP_RADIUS * self.scale), 3)
+            pygame.draw.circle(scr, T.cp_done if done else T.cp_todo, c, int(CP_RADIUS * self.scale), 3)
         wind = float(wind_at(lv, t)[0])
         if abs(wind) > 0.05:
             self.draw_wind(wind)
@@ -830,15 +837,15 @@ class App:
         if lv.fuel and live:
             notes.append(f"Fuel {max(lv.fuel - live.fuel_used, 0) / lv.fuel * 100:.0f}%")
         if notes:
-            self.text("   ".join(notes), self.w2s(sim.W - 0.4, 0.6), color=MUTED, anchor="bottomright")
+            self.text("   ".join(notes), self.w2s(sim.W - 0.4, 0.6), color=T.muted, anchor="bottomright")
 
     def draw_moon(self, rect):
         """The Moon block drawn as a grey rounded rock with a few craters (it still collides as its rect)."""
         scr = self.screen
-        pygame.draw.rect(scr, (196, 198, 204), rect, border_radius=min(rect.w, rect.h) // 3)
-        pygame.draw.rect(scr, (120, 124, 132), rect, 2, border_radius=min(rect.w, rect.h) // 3)
+        pygame.draw.rect(scr, T.moon, rect, border_radius=min(rect.w, rect.h) // 3)
+        pygame.draw.rect(scr, T.moon_edge, rect, 2, border_radius=min(rect.w, rect.h) // 3)
         for fx, fy, fr in ((0.3, 0.35, 0.12), (0.65, 0.6, 0.16), (0.5, 0.2, 0.07), (0.25, 0.7, 0.08)):
-            pygame.draw.circle(scr, (165, 168, 176), (rect.x + fx * rect.w, rect.y + fy * rect.h),
+            pygame.draw.circle(scr, T.crater, (rect.x + fx * rect.w, rect.y + fy * rect.h),
                                max(2, fr * min(rect.w, rect.h)))
 
     def draw_wind(self, wind):
@@ -848,8 +855,8 @@ class App:
             x = (k * 3.7 + t * wind * 2) % sim.W
             a = self.w2s(x, y)
             b = self.w2s(x - math.copysign(1.5, wind), y)
-            pygame.draw.line(self.screen, (140, 170, 220), a, b, 2)
-            pygame.draw.line(self.screen, (140, 170, 220), a,
+            pygame.draw.line(self.screen, T.wind, a, b, 2)
+            pygame.draw.line(self.screen, T.wind, a,
                              (a[0] - math.copysign(6, wind), a[1] - 4), 2)
 
     def draw_rocket(self, r, alpha=255, rays=False, surf=None):
@@ -864,7 +871,7 @@ class App:
             ang = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
             for k in range(N_RAYS):
                 end = self.w2s(r.x + math.cos(ang[k]) * d[k], r.y + math.sin(ang[k]) * d[k])
-                pygame.draw.line(surf, (120, 160, 230), self.w2s(r.x, r.y), end, 1)
+                pygame.draw.line(surf, T.ray, self.w2s(r.x, r.y), end, 1)
         # flame
         if not r.done and r.throttle > 0.02:
             ln = 0.5 + 1.6 * r.throttle * (0.85 + 0.15 * math.sin(pygame.time.get_ticks() * 0.05))
@@ -878,27 +885,27 @@ class App:
         if not r.done and abs(r.rcs) > 0.05:
             side = -math.copysign(1, r.rcs)
             ln = 0.25 + 0.6 * abs(r.rcs)
-            pygame.draw.polygon(surf, (210, 215, 225, alpha), [tp(side * 0.25, 0.62), tp(side * 0.25, 0.78),
+            pygame.draw.polygon(surf, (*T.puff, alpha), [tp(side * 0.25, 0.62), tp(side * 0.25, 0.78),
                                                                 tp(side * (0.25 + ln), 0.7)])
         # legs
         for side in (-1, 1):
-            pygame.draw.line(surf, (*BLACK, alpha), tp(side * 0.22, -0.55), tp(side * 0.6, -1.15), 3)
+            pygame.draw.line(surf, (*T.rocket_dark, alpha), tp(side * 0.22, -0.55), tp(side * 0.6, -1.15), 3)
         # body
         body = [tp(-0.25, -0.95), tp(0.25, -0.95), tp(0.25, 0.95), tp(-0.25, 0.95)]
-        pygame.draw.polygon(surf, (*YELLOW, alpha), body)
-        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.25, 0.8), tp(0.25, 0.8), tp(0.25, 1.0), tp(-0.25, 1.0)])
-        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.25, 0.2), tp(0.25, 0.2), tp(0.25, 0.3), tp(-0.25, 0.3)])
-        pygame.draw.polygon(surf, (*BLACK, alpha), [tp(-0.2, -0.95), tp(0.2, -0.95), tp(0.14, -1.1), tp(-0.14, -1.1)])
+        pygame.draw.polygon(surf, (*T.rocket, alpha), body)
+        pygame.draw.polygon(surf, (*T.rocket_dark, alpha), [tp(-0.25, 0.8), tp(0.25, 0.8), tp(0.25, 1.0), tp(-0.25, 1.0)])
+        pygame.draw.polygon(surf, (*T.rocket_dark, alpha), [tp(-0.25, 0.2), tp(0.25, 0.2), tp(0.25, 0.3), tp(-0.25, 0.3)])
+        pygame.draw.polygon(surf, (*T.rocket_dark, alpha), [tp(-0.2, -0.95), tp(0.2, -0.95), tp(0.14, -1.1), tp(-0.14, -1.1)])
         if r.result == "crashed":
             cx, cy = self.w2s(r.x, r.y)
-            pygame.draw.circle(surf, (*RED, min(alpha, 160)), (cx, cy), 10, 3)
+            pygame.draw.circle(surf, (*T.fail, min(alpha, 160)), (cx, cy), 10, 3)
 
     def draw_flyers(self):
         for f in self.flyers:
             if self.cfg["trails"] and len(f.trail) > 1:
                 pts = [self.w2s(*p) for p in f.trail[::2]]
                 if len(pts) > 1:
-                    col = (150, 200, 160) if f.rocket.result == "landed" else (200, 205, 215)
+                    col = T.trail_ok if f.rocket.result == "landed" else T.trail_bad
                     pygame.draw.lines(self.screen, col, False, pts, 1)
         ghosts = [f for f in self.flyers if f.rocket.done and f.rocket.result != "landed"]
         if ghosts:
@@ -911,8 +918,8 @@ class App:
             if not r.done or r.result == "landed":
                 self.draw_rocket(r, rays=self.cfg["show_rays"] and len(self.flyers) <= 2)
 
-    def text(self, s, pos, font=None, color=INK, anchor="topleft"):
-        t = (font or self.f_small).render(s, True, color)
+    def text(self, s, pos, font=None, color=None, anchor="topleft"):
+        t = (font or self.f_small).render(s, True, color or T.ink)
         rect = t.get_rect(**{anchor: pos})
         self.screen.blit(t, rect)
         return rect
@@ -920,10 +927,10 @@ class App:
     def draw_counter(self, big, small, title):
         x, y = self.w2s(0.6, sim.H - 0.6)
         if title:
-            self.text(title, (self.w2s(sim.W / 2, 0)[0], y + 4), self.f_med, INK, "midtop")
+            self.text(title, (self.w2s(sim.W / 2, 0)[0], y + 4), self.f_med, T.ink, "midtop")
             y += 30
-        self.text(big, (x, y), self.f_huge)
-        self.text(small, (x + 2, y + 48), self.f_small, GREEN)
+        self.text(big, (x, y), self.f_mono if T.dark else self.f_huge)
+        self.text(small, (x + 2, y + 48), self.f_small, T.ok)
 
     # ------------------------------------------------------------ panel
     def panel_buttons(self):
@@ -1105,13 +1112,14 @@ class App:
             y = WIN_H - 84
             btns.append(Button((x0, y, bw // 2 - 4, 32), "Open error log", self.open_error_log))
             btns.append(Button((x0 + bw // 2 + 4, y, bw // 2 - 4, 32), "Copy error log", self.copy_error_log))
+        btns.append(Button((WIN_W - 112, 8, 100, 30), lambda: "Light mode" if T.dark else "Dark mode", self.toggle_dark))
         return btns
 
     def draw_panel(self, mouse):
         scr = self.screen
         px = WIN_W - PANEL_W
-        pygame.draw.rect(scr, PANEL, (px, TOP_H, PANEL_W, WIN_H - TOP_H))
-        pygame.draw.line(scr, LINE, (px, TOP_H), (px, WIN_H))
+        pygame.draw.rect(scr, T.panel, (px, TOP_H, PANEL_W, WIN_H - TOP_H))
+        pygame.draw.line(scr, T.line, (px, TOP_H), (px, WIN_H))
         x0 = px + 16
         y = TOP_H + 16
         name = self.screen_name
@@ -1126,44 +1134,44 @@ class App:
             if self.training() and self.sandbox_train:
                 status += ", drilling your Sandbox"
             for i, chunk in enumerate(self.wrap(status, PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 106 + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 106 + i * 20), color=T.muted)
             yy = TOP_H + 152
             lvl = int(m.get("level", 1))
             for label, val in [("Practice steps", f"{m.get('timesteps', 0):,}"),
                                ("Attempts", f"{m.get('episodes', 0):,}"),
                                ("Landings", f"{m.get('landings', 0):,}"),
                                ("Unlocked level", f"{lvl}. {LEVEL_NAMES[lvl]}")]:
-                self.text(label, (x0, yy), color=MUTED)
+                self.text(label, (x0, yy), color=T.muted)
                 self.text(val, (WIN_W - 16, yy), anchor="topright")
                 yy += 22
             yy += 12
-            self.text("Landing rate per level (red line = unlock)", (x0, yy), color=MUTED)
+            self.text("Landing rate per level (red line = unlock)", (x0, yy), color=T.muted)
             yy += 24
             rates = m.get("rates", {})
             bar_w = PANEL_W - 32 - 150
             for n in LEVEL_NAMES:
                 r = rates.get(str(n))
-                col = INK if n <= lvl else (180, 184, 192)
+                col = T.ink if n <= lvl else T.locked
                 self.text(f"{n}. {LEVEL_NAMES[n]}", (x0, yy), color=col)
                 bx = x0 + 140
-                pygame.draw.rect(scr, (230, 233, 238), (bx, yy + 4, bar_w, 10))
+                pygame.draw.rect(scr, T.track, (bx, yy + 4, bar_w, 10))
                 if r is not None:
                     need = trainer.PASS_RATE[n]
-                    pygame.draw.rect(scr, GREEN if r >= need else YELLOW, (bx, yy + 4, int(bar_w * r), 10))
+                    pygame.draw.rect(scr, T.ok if r >= need else T.warn, (bx, yy + 4, int(bar_w * r), 10))
                     self.text(f"{r * 100:.0f}%", (WIN_W - 16, yy), anchor="topright")
                 mark = bx + int(bar_w * trainer.PASS_RATE[n])
-                pygame.draw.line(scr, RED, (mark, yy + 2), (mark, yy + 16))
+                pygame.draw.line(scr, T.fail, (mark, yy + 2), (mark, yy + 16))
                 yy += 22
             yy += 10
             for line in self.train_log[-4:]:
                 for chunk in self.wrap(line, PANEL_W - 32):
                     if yy < WIN_H - 76:          # stop above the Reset brain button
-                        self.text(chunk, (x0, yy), color=GREEN)
+                        self.text(chunk, (x0, yy), color=T.ok)
                     yy += 20
             if not m:
                 for i, chunk in enumerate(self.wrap("The rocket hasn't learned anything yet. Press Start training "
                                                     "and watch: it will crash a lot before it figures it out.", PANEL_W - 32)):
-                    self.text(chunk, (x0, yy + i * 20), color=MUTED)
+                    self.text(chunk, (x0, yy + i * 20), color=T.muted)
         elif name == "brain":
             m = self.brain_meta()
             self.text("The rocket's brain", (x0, y), self.f_med)
@@ -1183,26 +1191,26 @@ class App:
             yy = y + 30
             for line in lines:
                 for chunk in (self.wrap(line, PANEL_W - 32) or [""]):
-                    self.text(chunk, (x0, yy), color=INK if yy < y + 100 else MUTED)
+                    self.text(chunk, (x0, yy), color=T.ink if yy < y + 100 else T.muted)
                     yy += 20
             n, w = self.plan()
             new = self.planned_hidden()
             work = lambda h: sum(a * b for a, b in zip((sizes[0],) + h, h + (ACT_DIM,)))
             self.text("Brain builder", (x0, WIN_H - 270), self.f_med)
             self.text(f"Size: {sum(a * b + b for a, b in zip((sizes[0],) + new, new + (ACT_DIM,))):,} weights, about "
-                      f"{work(new) / work(DEFAULT_HIDDEN):.1f}x the work", (x0, WIN_H - 240), color=MUTED)
+                      f"{work(new) / work(DEFAULT_HIDDEN):.1f}x the work", (x0, WIN_H - 240), color=T.muted)
             self.text(f"Hidden layers: {n}", (x0, WIN_H - 204))
             self.text(f"Neurons per layer: {w}", (x0, WIN_H - 166))
             for i, chunk in enumerate(self.wrap(self.resize_status, PANEL_W - 32)[:2]):
-                self.text(chunk, (x0, WIN_H - 82 + i * 18), color=GREEN)
+                self.text(chunk, (x0, WIN_H - 82 + i * 18), color=T.ok)
         elif name == "watch":
             self.text("Watch the AI", (x0, y), self.f_med)
             self.text(f"Level: {self.watch_level_n}. {LEVEL_NAMES[self.watch_level_n]}", (x0, y + 30))
             rate = self.watch_landed / self.watch_attempts * 100 if self.watch_attempts else 0
             self.text(f"Landed {self.watch_landed} of {self.watch_attempts} ({rate:.0f}%)", (x0, y + 52))
             if self.level.twist:
-                self.text(self.level.twist[:44], (x0, y + 74), color=MUTED)
-            self.text("Pick a level:", (x0, y + 110), color=MUTED)
+                self.text(self.level.twist[:44], (x0, y + 74), color=T.muted)
+            self.text("Pick a level:", (x0, y + 110), color=T.muted)
         elif name == "replay":
             m = self.replay_meta()
             self.text("Training Replay", (x0, y), self.f_med)
@@ -1211,7 +1219,7 @@ class App:
                 self.text("Drilling this level with the latest brain", (x0, y + 30))
                 self.text(f"Landing rate here: {rate * 100:.0f}%" if rate is not None else "Landing rate here: -",
                           (x0, y + 52))
-                self.text(self.train_status[:44], (x0, y + 74), color=MUTED)
+                self.text(self.train_status[:44], (x0, y + 74), color=T.muted)
             elif self.ckpts:
                 self.text(f"Checkpoint {self.replay_idx + 1} of {len(self.ckpts)}", (x0, y + 30))
                 self.text(f"Trained for {m.get('timesteps', 0):,} steps", (x0, y + 52))
@@ -1219,21 +1227,21 @@ class App:
             else:
                 for i, chunk in enumerate(self.wrap("No checkpoints yet. Train for a while and a snapshot "
                                                     "is saved every 100,000 steps.", PANEL_W - 32)):
-                    self.text(chunk, (x0, y + 30 + i * 20), color=MUTED)
-            self.text("Level to replay:", (x0, y + 110), color=MUTED)
+                    self.text(chunk, (x0, y + 30 + i * 20), color=T.muted)
+            self.text("Level to replay:", (x0, y + 110), color=T.muted)
         elif name == "sandbox":
             self.text("Sandbox", (x0, y), self.f_med)
             lines = ["Drag the pad to move it.", "Drag empty space to draw a block.",
                      "Drag a block to move it.", "Right-click a block to delete it.",
-                     "Drag the blue circle to move", "the launch point."]
+                     "Drag the circle to move", "the launch point."]
             for i, line in enumerate(lines):
-                self.text(line, (x0, y + 30 + i * 21), color=MUTED)
+                self.text(line, (x0, y + 30 + i * 21), color=T.muted)
             ok, n = self.sandbox_results
             self.text(f"Landed {ok} of {n}", (x0, y + 168))
             rate = self.brain_meta().get("rates", {}).get("0")
             if self.sandbox_training() and rate is not None:
-                self.text(f"Training lands {rate * 100:.0f}% here", (x0, y + 190), color=MUTED)
-            self.text("Presets", (x0, TOP_H + 330), color=MUTED)
+                self.text(f"Training lands {rate * 100:.0f}% here", (x0, y + 190), color=T.muted)
+            self.text("Presets", (x0, TOP_H + 330), color=T.muted)
             yy = TOP_H + 404
             lv = self.edit
             world = next((n for n, g in WORLDS.items() if g == lv.gravity), f"{lv.gravity:.1f}")
@@ -1247,7 +1255,7 @@ class App:
             self.creatures.draw_panel(x0, y, PANEL_W - 32)
         elif name == "settings":
             self.text("Settings", (x0, y), self.f_med)
-            self.text(f"Version {__version__}   F11: fullscreen", (x0, y + 30), color=MUTED)
+            self.text(f"Version {__version__}   F11: fullscreen", (x0, y + 30), color=T.muted)
             yy = TOP_H + 96
             for label in ["Check for updates on open", "Install updates automatically",
                           "Show flight trails", "Show sensor rays", "Rockets on screen", "Simulation speed",
@@ -1263,15 +1271,15 @@ class App:
             self.text(f"{sim.W:.0f} x {sim.H:.0f} m", (WIN_W - 110, TOP_H + 96 + 11 * SETTINGS_ROW), anchor="topright")
             gpu_line = ("NVIDIA GPU: " + self.gpu_msg) if not self.gpu_ok else ("NVIDIA GPU ready. " + self.gpu_msg)
             for i, chunk in enumerate(self.wrap(gpu_line + " Training changes take effect when you leave Settings.", PANEL_W - 32)):
-                self.text(chunk, (x0, TOP_H + 90 + 14 * SETTINGS_ROW + i * 18), color=MUTED)
+                self.text(chunk, (x0, TOP_H + 90 + 14 * SETTINGS_ROW + i * 18), color=T.muted)
             msg = self.update_status
             if self.update_progress is not None:
                 msg = f"Downloading... {self.update_progress * 100:.0f}%"
             installable = self.update_info and not self.updating     # its button takes the first line's place
             for i, chunk in enumerate(self.wrap(msg, PANEL_W - 32)[:1 if installable else 3]):
-                self.text(chunk, (x0, TOP_H + (716 if installable else 674) + i * 20), color=MUTED)
+                self.text(chunk, (x0, TOP_H + (716 if installable else 674) + i * 20), color=T.muted)
             for i, chunk in enumerate(self.wrap(self.log_status, PANEL_W - 32)[:2]):
-                self.text(chunk, (x0, WIN_H - 44 + i * 18), color=MUTED)
+                self.text(chunk, (x0, WIN_H - 44 + i * 18), color=T.muted)
         for b in self.buttons:
             b.draw(scr, self.f_small, mouse)
 
@@ -1292,8 +1300,8 @@ class App:
         if not self.update_info or self.update_dismissed or self.screen_name == "settings":
             return []
         rect = pygame.Rect(WIN_W - PANEL_W + 10, WIN_H - 96, PANEL_W - 20, 86)
-        pygame.draw.rect(self.screen, (255, 248, 225), rect, border_radius=4)
-        pygame.draw.rect(self.screen, YELLOW, rect, 1, border_radius=4)
+        pygame.draw.rect(self.screen, T.banner, rect, border_radius=3)
+        pygame.draw.rect(self.screen, T.warn, rect, 1, border_radius=3)
         self.text(f"Update available: {self.update_info['version']}", (rect.x + 12, rect.y + 10), self.f_med)
         b1 = Button((rect.x + 12, rect.y + 44, 160, 30), "Install and restart", self.install_update)
         b2 = Button((rect.x + 180, rect.y + 44, 100, 30), "Later",
@@ -1343,7 +1351,7 @@ class App:
              "sandbox": self.update_sandbox, "settings": self.update_train,
              "brain": self.update_train, "creatures": self.creatures.update}[self.screen_name]()
 
-        self.screen.fill((255, 255, 255))
+        self.screen.fill(T.screen)
         name = self.screen_name
         if name == "creatures":
             self.creatures.draw(self.screen, pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1), mouse)
@@ -1370,14 +1378,14 @@ class App:
                               f"AI Rocket learns Level {self.replay_level_n}: {LEVEL_NAMES[self.replay_level_n]}")
         elif name == "sandbox":
             sx, sy = self.w2s(*self.edit.spawn)
-            pygame.draw.circle(self.screen, ACCENT, (sx, sy), int(1.2 * self.scale), 1)
+            pygame.draw.circle(self.screen, T.accent, (sx, sy), int(1.2 * self.scale), 1)
             if self.drag and self.drag[0] == "draw":
                 _, x0, y0, x1, y1 = self.drag
                 r = self.world_rect((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
-                pygame.draw.rect(self.screen, ACCENT, r, 2)
+                pygame.draw.rect(self.screen, T.accent, r, 2)
         # top bar
-        pygame.draw.rect(self.screen, (255, 255, 255), (0, 0, WIN_W, TOP_H))
-        pygame.draw.line(self.screen, LINE, (0, TOP_H), (WIN_W, TOP_H))
+        pygame.draw.rect(self.screen, T.topbar, (0, 0, WIN_W, TOP_H))
+        pygame.draw.line(self.screen, T.line, (0, TOP_H), (WIN_W, TOP_H))
         for t in self.tabs:
             t.draw(self.screen, self.f_small, mouse)
         self.draw_panel(mouse)

@@ -10,7 +10,7 @@ def numeric_check(agent, obs, act, old_logp, adv, ret, param, idx):
     orig = param[idx]
     def total():
         g, s = agent.losses_and_grads(obs, act, old_logp, adv, ret, **CAPS_ARGS)
-        return s["pi_loss"] + 0.5 * s["v_loss"] + s["caps_time"] + s["caps_space"]
+        return s["pi_loss"] + 0.5 * s["v_loss"] + s["caps_time"] + s["caps_space"] + s["pred_loss"]
     param[idx] = orig + eps
     up = total()
     param[idx] = orig - eps
@@ -64,3 +64,45 @@ def test_growing_the_brain_keeps_what_it_does(tmp_path):
     assert tr2.agent.hidden == (192, 192, 192)
     assert trainer.resize_brain(str(tmp_path), (64,)) == "reset"
     assert trainer.brain_shape(str(tmp_path)) == (64,) and not (tmp_path / "policy.npz").exists()
+
+
+def test_prediction_head_gradients_match_numeric(monkeypatch):
+    from rocketlander import ppo
+    monkeypatch.setattr(ppo, "PRED_COEF", 0.5)
+    rng = np.random.default_rng(2)
+    agent = Agent(6, 2, hidden=(8, 8), seed=1)
+    agent.actor.params = [p.astype(np.float64) for p in agent.actor.params]
+    agent.critic.params = [p.astype(np.float64) for p in agent.critic.params]
+    agent.log_std = agent.log_std.astype(np.float64)
+    agent.pred = [rng.normal(0, 0.3, p.shape) for p in agent.pred]
+    obs = rng.normal(size=(16, 6))
+    mu, _ = agent.actor.forward(obs)
+    act = mu + rng.normal(0, 0.5, mu.shape)
+    old_logp = agent.log_prob(act, mu)
+    adv, ret = rng.normal(size=16), rng.normal(size=16)
+    CAPS_ARGS.clear()
+    CAPS_ARGS.update(pred_target=rng.normal(size=(16, 6)), pred_mask=(rng.random(16) > 0.2).astype(float))
+    grads, s = agent.losses_and_grads(obs, act, old_logp, adv, ret, **CAPS_ARGS)
+    assert s["pred_loss"] > 0
+    params = agent.all_params()
+    for k in [0, 1, 2, 3, len(params) - 2, len(params) - 1]:     # actor layers the head trains, and the head
+        p = params[k]
+        idx = tuple(rng.integers(0, s) for s in p.shape)
+        num = numeric_check(agent, obs, act, old_logp, adv, ret, p, idx)
+        assert abs(num - grads[k][idx]) < 1e-5 + 1e-3 * abs(num), (k, num, grads[k][idx])
+    CAPS_ARGS.clear()
+
+
+def test_saves_load_with_or_without_the_prediction_head(monkeypatch):
+    from rocketlander import ppo
+    old = Agent(6, 2, hidden=(8, 8), seed=1)
+    monkeypatch.setattr(ppo, "PRED_COEF", 0.1)
+    new = Agent(6, 2, hidden=(8, 8), seed=2)
+    new.load_state(old.state())                      # old save: everything but the head carries over
+    np.testing.assert_array_equal(new.actor.params[0], old.actor.params[0])
+    assert not new.pred[0].any()
+    new.pred[0] += 1
+    monkeypatch.setattr(ppo, "PRED_COEF", 0.0)
+    back = Agent(6, 2, hidden=(8, 8), seed=3)
+    back.load_state(new.state())                     # switched off again: the head is just ignored
+    np.testing.assert_array_equal(back.log_std, new.log_std)

@@ -9,6 +9,7 @@ Gradients are worked out by hand (backprop) so no PyTorch is needed.
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 
@@ -19,6 +20,10 @@ GAMMA = 0.995
 CAPS_TIME = 0.05      # controls shouldn't jump between one moment and the next
 CAPS_SPACE = 0.05     # nearly identical situations should get nearly identical controls
 CAPS_NOISE = 0.05     # how far "nearly identical" is, in sensor units
+# Prediction helper: a linear head on the actor's last hidden layer guesses how every sensor changes by the next
+# step (from that layer plus the action taken). Its error trains the actor's hidden layers on the physics every
+# step, not just from late, noisy rewards. 0 = off; an experiment, set with ROCKET_PRED_COEF for now.
+PRED_COEF = float(os.environ.get("ROCKET_PRED_COEF", "0"))
 
 
 class MLP:
@@ -42,8 +47,9 @@ class MLP:
             acts.append(x)
         return x, acts
 
-    def backward(self, acts, grad_out, input_grad=False):
-        """Gradients for every weight; with input_grad, also (grads, gradient for the input)."""
+    def backward(self, acts, grad_out, input_grad=False, hidden_grad=None):
+        """Gradients for every weight; with input_grad, also (grads, gradient for the input).
+        hidden_grad is an extra gradient arriving at the last hidden layer's output (the prediction head's)."""
         grads = [None] * len(self.params)
         n = len(self.params) // 2
         g = grad_out
@@ -51,7 +57,10 @@ class MLP:
             grads[2 * i] = acts[i].T @ g
             grads[2 * i + 1] = g.sum(axis=0)
             if i > 0:
-                g = (g @ self.params[2 * i].T) * (1 - acts[i] ** 2)
+                g = g @ self.params[2 * i].T
+                if i == n - 1 and hidden_grad is not None:
+                    g = g + hidden_grad
+                g = g * (1 - acts[i] ** 2)
         if input_grad:
             return grads, g @ self.params[0].T
         return grads
@@ -116,12 +125,17 @@ class Agent:
         self.actor = MLP([obs_dim, *hidden, act_dim], rng, out_scale=0.01, xp=xp)
         self.critic = MLP([obs_dim, *hidden, 1], rng, out_scale=1.0, xp=xp)
         self.log_std = xp.full(act_dim, -0.5, dtype=np.float32)
+        self.pred_coef = PRED_COEF
+        self.pred = []            # prediction head [weights, bias], only when it's switched on
+        if self.pred_coef > 0:
+            self.pred = [xp.zeros((hidden[-1] + act_dim, obs_dim), dtype=np.float32),
+                         xp.zeros(obs_dim, dtype=np.float32)]
         self.lr = lr
         self.opt = Adam(self.all_params(), lr)
         self.caps_scale = 0.0     # smoothness weight; the trainer turns it up once the rocket can land
 
     def all_params(self):
-        return self.actor.params + self.critic.params + [self.log_std]
+        return self.actor.params + self.critic.params + [self.log_std] + self.pred   # head last: old saves line up
 
     # -------------------------------------------------------- acting
     def act(self, obs, rng):
@@ -147,7 +161,7 @@ class Agent:
 
     # -------------------------------------------------------- learning
     def losses_and_grads(self, obs, act, old_logp, adv, ret, clip=0.2, vf_coef=0.5, ent_coef=0.0,
-                         obs_next=None, has_next=None, noise=None, caps_scale=1.0):
+                         obs_next=None, has_next=None, noise=None, caps_scale=1.0, pred_target=None, pred_mask=None):
         B = len(obs)
         xp = self.xp
         mu, a_acts = self.actor.forward(obs)
@@ -163,7 +177,17 @@ class Agent:
         z = (act - mu) / std
         d_mu = d_logp[:, None] * z / std
         d_logstd = (d_logp[:, None] * (z ** 2 - 1)).sum(0) - ent_coef  # entropy = sum(log_std) + c
-        a_grads = self.actor.backward(a_acts, d_mu)
+        pred_loss, p_grads, h_grad = 0.0, [], None
+        if self.pred and pred_target is not None:
+            # guess each sensor's (scaled) change from the last hidden layer + the action taken
+            x = xp.concatenate([a_acts[-2], act.astype(a_acts[-2].dtype)], axis=1)
+            err = (x @ self.pred[0] + self.pred[1] - pred_target) * pred_mask[:, None]
+            k = self.pred_coef / (B * pred_target.shape[1])
+            pred_loss = k * (err ** 2).sum()
+            d_pred = 2 * k * err
+            p_grads = [x.T @ d_pred, d_pred.sum(0)]
+            h_grad = d_pred @ self.pred[0][:a_acts[-2].shape[1]].T
+        a_grads = self.actor.backward(a_acts, d_mu, hidden_grad=h_grad)
         caps_t = caps_s = 0.0
         if obs_next is not None and caps_scale > 0:
             ct, cs = CAPS_TIME * caps_scale, CAPS_SPACE * caps_scale
@@ -187,10 +211,10 @@ class Agent:
         c_grads = self.critic.backward(c_acts, (vf_coef * (v - ret) / B)[:, None])
 
         stats = {"pi_loss": float(pi_loss), "v_loss": float(v_loss), "caps_time": float(caps_t),
-                 "caps_space": float(caps_s),
+                 "caps_space": float(caps_s), "pred_loss": float(pred_loss),
                  "clip_frac": float((xp.abs(ratio - 1) > clip).mean()),
                  "approx_kl": float(((ratio - 1) - xp.log(ratio)).mean())}
-        return a_grads + c_grads + [d_logstd], stats
+        return a_grads + c_grads + [d_logstd] + p_grads, stats
 
     def update(self, batch, epochs=6, minibatch=1024, clip=0.2, max_grad=0.5, rng=None, target_kl=None):
         """target_kl turns on a self-adjusting learning rate: up when the brain barely changed, down when it
@@ -201,6 +225,12 @@ class Agent:
         obs_next, has_next = batch.get("obs_next"), batch.get("has_next")
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         n = len(obs)
+        target = mask = None
+        if self.pred and obs_next is not None:
+            mask = has_next
+            delta = obs_next - obs
+            spread = xp.sqrt((delta ** 2 * mask[:, None]).sum(0) / max(float(mask.sum()), 1.0)) + 1e-3
+            target = delta / spread       # each sensor counts the same, whatever its range
         stats = {}
         for _ in range(epochs):
             idx = xp.asarray(rng.permutation(n))
@@ -211,6 +241,8 @@ class Agent:
                 if obs_next is not None and self.caps_scale > 0:
                     caps = dict(caps_scale=self.caps_scale, obs_next=obs_next[mb], has_next=has_next[mb],
                                 noise=CAPS_NOISE * self.randn(obs[mb].shape, rng))
+                if target is not None:
+                    caps.update(pred_target=target[mb], pred_mask=mask[mb])
                 grads, stats = self.losses_and_grads(obs[mb], act[mb], old_logp[mb], adv[mb], ret[mb], clip, **caps)
                 norm = float(xp.sqrt(sum((g ** 2).sum() for g in grads)))
                 if norm > max_grad:
@@ -239,8 +271,11 @@ class Agent:
     def load_state(self, d):
         xp = self.xp
         for i, p in enumerate(self.all_params()):
-            p[...] = xp.asarray(d[f"p{i}"])
+            if f"p{i}" in d:              # a save from before the prediction head: the head starts fresh
+                p[...] = xp.asarray(d[f"p{i}"])
         for i in range(len(self.opt.m)):
+            if f"m{i}" not in d:
+                continue
             self.opt.m[i][...] = xp.asarray(d[f"m{i}"])
             self.opt.v[i][...] = xp.asarray(d[f"v{i}"])
         self.opt.t = int(d["adam_t"])

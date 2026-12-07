@@ -9,6 +9,7 @@ Screens:
 """
 from __future__ import annotations
 
+import dataclasses
 import glob
 import math
 import multiprocessing as mp
@@ -113,6 +114,8 @@ class App:
             pass
         self.cfg = settings.load()
         self.focus_level = 0         # Training Replay's "Train on this level"; lasts until the app closes
+        self.sandbox_train = None    # the Sandbox scenario training drills (a dict of Level fields), same lifetime
+        self.sandbox_dirty = False   # edited since training started on it
         trainer.apply_options(self.train_options())
         self.selftest = selftest
         self.open_window()
@@ -239,7 +242,8 @@ class App:
     def train_options(self):
         return {"max_steps": self.cfg.get("max_steps", sim.MAX_STEPS), "random_spawn": self.cfg.get("random_spawn", False),
                 "map_size": self.cfg.get("map_size", 1.0), "engine_failures": self.cfg.get("engine_failures", False),
-                "surprises": self.cfg.get("surprises", False), "focus_level": self.focus_level}
+                "surprises": self.cfg.get("surprises", False), "focus_level": self.focus_level,
+                "sandbox": self.sandbox_train}
 
     def wanted_setup(self):
         return self.cfg.get("train_method", "ppo"), tuple(self.train_options().items()), self.device()
@@ -482,6 +486,8 @@ class App:
     def toggle_focus(self):
         """Train the shared brain mostly on the level shown, or go back to normal training."""
         self.focus_level = 0 if self.focusing() else self.replay_level_n
+        if self.focus_level:
+            self.sandbox_train = None
         if self.focus_level or self.training():
             self.stop_training(wait=True)
             self.start_training()
@@ -548,6 +554,7 @@ class App:
         self.round_wait = 0
 
     def level_changed(self):
+        self.sandbox_dirty = True
         for f in self.flyers:
             f.rocket.refresh_level()
 
@@ -612,6 +619,8 @@ class App:
             self.drag = ("draw", self.drag[1], self.drag[2], x, y)
 
     def sandbox_mouse_up(self):
+        if self.drag and self.drag[0] == "spawn":
+            self.sandbox_dirty = True
         if self.drag and self.drag[0] == "draw":
             _, x0, y0, x1, y1 = self.drag
             r = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
@@ -619,6 +628,22 @@ class App:
                 self.edit.obstacles.append(r)
                 self.level_changed()
         self.drag = None
+
+    def sandbox_training(self):
+        return self.sandbox_train is not None and self.training()
+
+    def toggle_sandbox_train(self):
+        """Train the shared brain mostly on this scenario (or on the latest edits of it), or go back to normal."""
+        if self.sandbox_training() and not self.sandbox_dirty:
+            self.sandbox_train = None
+        else:
+            lv = dataclasses.replace(self.edit, pad_vx=self.edit_pad_speed, pad_dy=0.0)
+            self.sandbox_train = dataclasses.asdict(lv)
+            self.focus_level = 0
+        self.sandbox_dirty = False
+        if self.sandbox_train or self.training():
+            self.stop_training(wait=True)
+            self.start_training()
 
     def sandbox_preset(self, kind):
         lv = self.edit
@@ -975,18 +1000,24 @@ class App:
                 self.edit.fuel = float(min(max(self.edit.fuel + d, 0.0), 20.0))
 
             for fn, step in [(wind, 0.5), (pad_w, 0.2), (pad_speed, 0.25), (swing, 0.5), (gravity, 1), (fuel, 2.0)]:
-                btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: f(-s)))
-                btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: f(s)))
+                btns.append(Button((x0 + bw - 84, y, 38, 30), "-", lambda f=fn, s=step: (f(-s), self.level_changed())))
+                btns.append(Button((x0 + bw - 40, y, 38, 30), "+", lambda f=fn, s=step: (f(s), self.level_changed())))
                 y += 38
 
             def sea():
                 lv = self.edit
                 lv.bob_amp = 0.0 if lv.bob_amp else 0.35
                 lv.pad_dy = 0.0
+                self.sandbox_dirty = True
                 self.launch()
 
             btns.append(Button((x0 + bw - 84, y, 84, 30), lambda: "On" if self.edit.bob_amp else "Off", sea,
                                toggle=lambda: bool(self.edit.bob_amp)))
+            btns.append(Button((x0, WIN_H - 52, bw, 32),
+                               lambda: "Train the brain on this" if not self.sandbox_training()
+                               else "Train on my changes" if self.sandbox_dirty
+                               else "Training on this (click to stop)",
+                               self.toggle_sandbox_train, toggle=self.sandbox_training))
         elif self.screen_name == "brain":
             y = WIN_H - 210
             for fn in (self.plan_layers, self.plan_width):
@@ -1092,6 +1123,8 @@ class App:
                 status += f", {self.train_sps:,.0f} steps/s"
             if self.training() and self.focus_level:
                 status += f", drilling level {self.focus_level}"
+            if self.training() and self.sandbox_train:
+                status += ", drilling your Sandbox"
             for i, chunk in enumerate(self.wrap(status, PANEL_W - 32)):
                 self.text(chunk, (x0, TOP_H + 106 + i * 20), color=MUTED)
             yy = TOP_H + 152
@@ -1197,6 +1230,9 @@ class App:
                 self.text(line, (x0, y + 30 + i * 21), color=MUTED)
             ok, n = self.sandbox_results
             self.text(f"Landed {ok} of {n}", (x0, y + 168))
+            rate = self.brain_meta().get("rates", {}).get("0")
+            if self.sandbox_training() and rate is not None:
+                self.text(f"Training lands {rate * 100:.0f}% here", (x0, y + 190), color=MUTED)
             self.text("Presets", (x0, TOP_H + 330), color=MUTED)
             yy = TOP_H + 404
             lv = self.edit

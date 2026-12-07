@@ -108,3 +108,23 @@ def test_level_picks_follow_focus_and_weak_levels():
         assert picks.count(7) > 1400
     finally:
         trainer.apply_options({})
+
+
+def test_sandbox_scenario_gets_most_flights_from_its_own_start():
+    import dataclasses
+    from rocketlander.sim import Level
+    lv = Level(pad_x=13.0, pad_top=3.0, pad_w=3.0, spawn=(5.0, 26.0), spawn_v=(0.0, -1.0),
+               obstacles=[(0.0, 14.0, 7.0, 14.5)], wind=1.5)
+    trainer.apply_options({"sandbox": dataclasses.asdict(lv)})
+    try:
+        envs = trainer.EnvSet(4, 0)
+        assert sum(envs.pick() == 0 for _ in range(1000)) > 700
+        picks = [envs.choose() for _ in range(20)]
+        sandbox = [(got, route) for got, route, n in picks if n == 0]
+        got, route = sandbox[0]
+        assert (got.spawn, got.wind, got.obstacles) == (lv.spawn, 1.5, lv.obstacles)
+        assert all(r is route for _, r in sandbox)        # its route map is built once and reused
+        batch, episodes = envs.rollout(trainer.Agent(trainer.OBS_DIM, trainer.ACT_DIM, seed=0), 400)
+        assert any(level == 0 for level, _ in episodes)
+    finally:
+        trainer.apply_options({})

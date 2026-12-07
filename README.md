@@ -32,7 +32,7 @@ Settings live in `%APPDATA%\RocketLander\settings.json` on Windows and `~/.confi
 
 - **Train**: start and stop training. The rockets on screen fly with whatever the brain knows right now, so you watch it improve live. The side panel shows attempts, landings, which level it's unlocked and the landing rate on each level. Training runs in background processes (you pick how many in Settings) and saves as it goes, so you can close the app and pick up later. **Reset brain** wipes it back to nothing.
 - **Watch**: a bunch of rockets fly the same random layout at once. Pick any of the 11 levels. The bottom corner shows the gravity, the wind and the fuel left when a level has them.
-- **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing.
+- **Training Replay**: a snapshot is saved every 100,000 steps, and this plays them back in order. You see your own run go from crashing every time to landing. **Train the brain on this level** drills the level you picked: 80% of training flights go to it (the rest keep the other levels fresh) and the rockets on screen fly the latest brain there, with its landing rate. It trains the same brain as the Train tab. Click it again, or close the app, to go back to normal training.
 - **Sandbox**: drag the pad, draw blocks, drag them around, right-click to delete, and change the wind, pad width and pad speed. You can also make the wind swing from side to side, switch gravity between Moon, Mars, Earth and a heavy world, set a fuel limit and turn the pad into a bobbing sea barge. Changes apply while the rocket is mid-flight.
 - **Brain**: a live map of the rocket's neural network. The 52 sensor inputs are on the left, the hidden layers in the middle, and throttle, engine angle and side thrusters on the right. Dots light up as a rocket flies. Hover any dot to see which layer it's in, what it's doing right now, what's pushing it and what it feeds into.
 
@@ -113,7 +113,7 @@ Evolution and SAC run in one process (on the GPU when there is one), and the Mac
 
 In the Moon Mission the brain's "target" inputs point at the ring until it has flown through it, then at the pad, and a "checkpoint to go" input tells it which half of the trip it's on.
 
-Once everything is unlocked, training jumps between all 14 levels at random, each getting an equal share, and the Train tab shows a random level each round too, so the finished brain keeps facing every situation instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
+Once everything is unlocked, training jumps between all 14 levels at random, giving more flights to the levels it lands least (a level it has mastered still gets a little practice), and the Train tab shows a random level each round too, so the finished brain keeps facing every situation instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
 
 ## Training on an NVIDIA GPU (experimental)
 

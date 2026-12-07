@@ -1185,7 +1185,8 @@ class App:
                      "",
                      "Dots light up live as one rocket flies: orange positive, blue negative. With Live signal on, "
                      "lines are the connections carrying the most right now; off, the strongest weights. "
-                     "Hover a dot or line to see what it is. Scroll to zoom in for every neuron and more lines.",
+                     "Hover a dot or line to see what it is. Scroll to zoom in for every neuron and more lines. "
+                     "Click a dot to trace its strongest chain from inputs to outputs.",
                      "",
                      "The graph below shows one output against one input, with a polynomial that matches it. "
                      "Click an input or output dot to change it."]

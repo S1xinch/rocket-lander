@@ -26,7 +26,7 @@ import pygame
 from . import __version__, evolver, settings, trainer, updater
 from .backend import gpu_status
 from .creatureview import CreatureScreen
-from .brainview import EDGES_PER_LAYER, BrainView
+from .brainview import BrainView
 from . import levels
 from .levels import LEVEL_NAMES, make_level, respawn
 from .policy import NumpyPolicy
@@ -1183,8 +1183,9 @@ class App:
                      "",
                      f"Left: the {sizes[0]} numbers it senses. Right: throttle, engine angle and side thrusters.",
                      "",
-                     "Dots light up live as one rocket flies: orange positive, blue negative. Lines are the "
-                     f"{EDGES_PER_LAYER} strongest connections per layer. Hover a dot to see what it is.",
+                     "Dots light up live as one rocket flies: orange positive, blue negative. With Live signal on, "
+                     "lines are the connections carrying the most right now; off, the strongest weights. "
+                     "Hover a dot or line to see what it is. Scroll to zoom in for every neuron and more lines.",
                      "",
                      "The graph below shows one output against one input, with a polynomial that matches it. "
                      "Click an input or output dot to change it."]
@@ -1317,15 +1318,18 @@ class App:
         mouse = pygame.mouse.get_pos()
         self.buttons = self.panel_buttons()
         for e in events:
+            if e.type == pygame.MOUSEBUTTONDOWN and any(b.click(e.pos) for b in self.tabs + self.buttons
+                                                         + getattr(self, "banner", [])):
+                continue
+            if self.screen_name == "brain":
+                self.brain_view.handle(e)
+            elif self.screen_name == "creatures" and self.creatures.brain_open():
+                self.creatures.brain_view.handle(e)
             if e.type == pygame.MOUSEBUTTONDOWN:
-                if any(b.click(e.pos) for b in self.tabs + self.buttons + getattr(self, "banner", [])):
-                    continue
                 if self.screen_name == "sandbox":
                     self.sandbox_mouse_down(e.pos, e.button)
                 elif self.screen_name == "creatures":
                     self.creatures.mouse_down(e.pos, e.button)
-                elif self.screen_name == "brain":
-                    self.brain_view.click()
             elif e.type == pygame.MOUSEMOTION and self.screen_name == "sandbox":
                 self.sandbox_mouse_move(e.pos)
             elif e.type == pygame.MOUSEMOTION and self.screen_name == "creatures":

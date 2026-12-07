@@ -6,6 +6,7 @@ import numpy as np
 import pygame
 
 from .sim import K_OBS, N_RAYS
+from .theme import T
 
 INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "Spin",
                 "Position across", "Height", "Wind",
@@ -22,14 +23,10 @@ GRAPH_H = 200             # height of the graph strip under the diagram
 DEGREE = 5                # polynomial degree; 5 matched every one-input curve we tried to within 0.02
 
 SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
-POS = (235, 140, 30)      # positive: orange
-NEG = (40, 110, 220)      # negative: blue
-BG = (250, 251, 253)
-INK = (33, 37, 45)
-MUTED = (110, 116, 128)
 
 
-def mix(c, t, base=BG):
+def mix(c, t, base=None):
+    base = base or T.panel
     t = float(min(max(t, 0.0), 1.0))
     return tuple(int(base[i] + (c[i] - base[i]) * t) for i in range(3))
 
@@ -95,7 +92,7 @@ class BrainView:
         pos = []
         for li, n in enumerate(sizes):
             x = left + (right - left) * li / (cols - 1)
-            top, bottom = rect.top + 20, rect.bottom - 20
+            top, bottom = rect.top + 30, rect.bottom - 20     # clear of the column titles
             if n == 1:
                 ys = [(top + bottom) / 2]
             else:
@@ -129,7 +126,7 @@ class BrainView:
 
     def draw(self, scr, full, layers, obs, mouse, fonts):
         f_small, f_med = fonts
-        pygame.draw.rect(scr, BG, full)
+        pygame.draw.rect(scr, T.panel, full)
         rect = pygame.Rect(full.x, full.y, full.w, full.h - GRAPH_H)
         self.n_layers = len(layers)
         self.pick = [min(self.pick[0], layers[0][0].shape[0] - 1), min(self.pick[1], layers[-1][0].shape[1] - 1)]
@@ -138,32 +135,32 @@ class BrainView:
         names = self.layer_names(len(layers))
         for li, i, j, w, m in self.strongest_edges(layers):
             a, b = pos[li][i], pos[li + 1][j]
-            pygame.draw.aaline(scr, mix(POS if w > 0 else NEG, 0.15 + 0.6 * m), a, b)
+            pygame.draw.aaline(scr, mix(T.pos if w > 0 else T.neg, 0.15 + 0.6 * m), a, b)
         # columns, titles
         for li, pts in enumerate(pos):
             x = pts[0][0]
-            t = f_small.render(names[li].split(" (")[0], True, MUTED)
+            t = f_small.render(names[li].split(" (")[0], True, T.muted)
             scr.blit(t, t.get_rect(midbottom=(x, rect.top + 16)))
         hover, best = None, 9.0
         for li, pts in enumerate(pos):
             for k, (x, y) in enumerate(pts):
                 v = float(acts[li][k])
-                col = mix(POS if v > 0 else NEG, 0.25 + 0.75 * min(abs(v), 1.0))
+                col = mix(T.pos if v > 0 else T.neg, 0.25 + 0.75 * min(abs(v), 1.0))
                 r = 6 if li in (0, len(pos) - 1) else 3
                 pygame.draw.circle(scr, col, (int(x), int(y)), r)
                 picked = (li, k) in ((0, self.pick[0]), (len(pos) - 1, self.pick[1]))
-                pygame.draw.circle(scr, INK if picked else (150, 155, 165), (int(x), int(y)), r + picked, 1 + picked)
+                pygame.draw.circle(scr, T.ink if picked else T.muted, (int(x), int(y)), r + picked, 1 + picked)
                 d = ((mouse[0] - x) ** 2 + (mouse[1] - y) ** 2) ** 0.5
                 if d < best:
                     hover, best = (li, k), d
         # labels for inputs and outputs
         for k, (x, y) in enumerate(pos[0]):
             if k % 2 == 0 or len(pos[0]) < 30:
-                t = f_small.render(self.name_of(names, 0, k), True, MUTED)
+                t = f_small.render(self.name_of(names, 0, k), True, T.muted)
                 scr.blit(t, t.get_rect(midright=(x - 10, y)))
         for k, (x, y) in enumerate(pos[-1]):
             v = float(acts[-1][k])
-            t = f_med.render(self.label(k, v), True, INK)
+            t = f_med.render(self.label(k, v), True, T.ink)
             scr.blit(t, t.get_rect(midleft=(x + 12, y)))
         self.hover = hover if best < 9.0 else None
         self.draw_graph(scr, pygame.Rect(full.x + 16, rect.bottom, full.w - 32, GRAPH_H - 12), layers, obs, names,
@@ -171,7 +168,7 @@ class BrainView:
         if self.hover:
             li, k = self.hover
             x, y = pos[li][k]
-            pygame.draw.circle(scr, INK, (int(x), int(y)), 9, 2)
+            pygame.draw.circle(scr, T.ink, (int(x), int(y)), 9, 2)
             self.tooltip(scr, full, mouse, self.describe(layers, acts, names, li, k), f_small)
 
     def draw_graph(self, scr, box, layers, obs, names, fonts):
@@ -183,27 +180,27 @@ class BrainView:
         xs, ys = sweep(layers, obs, k, m, lo, hi, self.last)
         coef = np.polyfit(xs, ys, DEGREE)
         fit = np.polyval(coef, xs)
-        pygame.draw.rect(scr, (255, 255, 255), box)
-        pygame.draw.rect(scr, (200, 204, 212), box, 1)
+        pygame.draw.rect(scr, T.card, box)
+        pygame.draw.rect(scr, T.line, box, 1)
         plot = pygame.Rect(box.x + 40, box.y + 50, box.w - 56, box.h - 74)
         to_px = lambda x, y: (plot.x + (x - lo) / (hi - lo) * plot.w, plot.centery - y / 1.05 * plot.h / 2)
         for y in (-1, 0, 1):
-            pygame.draw.line(scr, (232, 234, 238), to_px(lo, y), to_px(hi, y))
-            t = f_small.render(f"{y:+d}" if y else "0", True, MUTED)
+            pygame.draw.line(scr, T.grid, to_px(lo, y), to_px(hi, y))
+            t = f_small.render(f"{y:+d}" if y else "0", True, T.muted)
             scr.blit(t, t.get_rect(midright=(plot.x - 6, to_px(lo, y)[1])))
-        pygame.draw.lines(scr, (150, 155, 165), False, [to_px(x, y) for x, y in zip(xs, ys)], 5)
-        pygame.draw.lines(scr, POS, False, [to_px(x, y) for x, y in zip(xs, fit)], 2)
+        pygame.draw.lines(scr, T.muted, False, [to_px(x, y) for x, y in zip(xs, ys)], 5)
+        pygame.draw.lines(scr, T.pos, False, [to_px(x, y) for x, y in zip(xs, fit)], 2)
         cx, cy = to_px(now, float(np.interp(now, xs, ys)))
-        pygame.draw.circle(scr, INK, (int(cx), int(cy)), 5)
+        pygame.draw.circle(scr, T.ink, (int(cx), int(cy)), 5)
         out, inp = self.name_of(names, len(names) - 1, m), self.name_of(names, 0, k)
-        scr.blit(f_med.render(f"{out} vs {inp}", True, INK), (box.x + 10, box.y + 6))
+        scr.blit(f_med.render(f"{out} vs {inp}", True, T.ink), (box.x + 10, box.y + 6))
         gap = float(np.abs(fit - ys).max())
         info = f"≈ {formula(coef)}   (x = {inp}, now {now:+.2f}; biggest gap {gap:.3f})"
-        scr.blit(f_small.render(info, True, POS), (box.x + 10, box.y + 30))
+        scr.blit(f_small.render(info, True, T.pos), (box.x + 10, box.y + 30))
         for x, a in ((lo, "midleft"), (hi, "midright")):
-            t = f_small.render(f"{x:+.2f}", True, MUTED)
+            t = f_small.render(f"{x:+.2f}", True, T.muted)
             scr.blit(t, t.get_rect(**{a: (to_px(x, 0)[0], plot.bottom + 12)}))
-        hint = f_small.render("Grey: the real brain. Orange: the polynomial.", True, MUTED)
+        hint = f_small.render("Grey: the real brain. Orange: the polynomial.", True, T.muted)
         scr.blit(hint, hint.get_rect(topright=(box.right - 10, box.y + 9)))
 
     def describe(self, layers, acts, names, li, k):
@@ -240,17 +237,17 @@ class BrainView:
         return f"H{li} #{k + 1}"
 
     def tooltip(self, scr, rect, mouse, lines, font):
-        surfs = [font.render(s, True, INK) for s in lines]
+        surfs = [font.render(s, True, T.ink) for s in lines]
         w = max(s.get_width() for s in surfs) + 20
         h = sum(s.get_height() + 2 for s in surfs) + 14
         x = mouse[0] + 16 if mouse[0] + 16 + w < rect.right else mouse[0] - 16 - w
         y = min(mouse[1] + 12, rect.bottom - h)
         box = pygame.Rect(x, y, w, h)
-        pygame.draw.rect(scr, (255, 255, 255), box, border_radius=4)
-        pygame.draw.rect(scr, (200, 204, 212), box, 1, border_radius=4)
+        pygame.draw.rect(scr, T.card, box, border_radius=4)
+        pygame.draw.rect(scr, T.line, box, 1, border_radius=4)
         yy = y + 7
         for i, s in enumerate(surfs):
             if i == 0:
-                s = font.render(lines[0], True, MUTED)
+                s = font.render(lines[0], True, T.muted)
             scr.blit(s, (x + 10, yy))
             yy += s.get_height() + 2

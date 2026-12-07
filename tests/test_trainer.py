@@ -93,3 +93,18 @@ def test_last_level_gives_every_level_an_equal_turn():
     assert picks.min() > 300 and picks.max() < 500          # about 400 each, not half on the last level
     envs.max_level = 5
     assert sum(envs.pick() == 5 for _ in range(1000)) > 500  # earlier on, the newest level still gets most turns
+
+
+def test_level_picks_follow_focus_and_weak_levels():
+    envs = trainer.EnvSet(1, 0)
+    envs.max_level = trainer.TOP_LEVEL
+    envs.rates = {n: 1.0 for n in range(1, trainer.TOP_LEVEL + 1)}
+    envs.rates[3] = 0.0          # one weak level among mastered ones gets most of the practice
+    picks = [envs.pick() for _ in range(2000)]
+    assert picks.count(3) > 1000
+    trainer.apply_options({"focus_level": 7})
+    try:
+        picks = [envs.pick() for _ in range(2000)]
+        assert picks.count(7) > 1400
+    finally:
+        trainer.apply_options({})

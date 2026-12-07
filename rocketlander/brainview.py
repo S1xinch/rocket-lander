@@ -18,7 +18,8 @@ INPUT_NAMES = (["Speed sideways", "Speed up/down", "Tilt (sin)", "Tilt (cos)", "
                   for f in ("distance across", "distance up/down", "width", "height")]
                + ["Main engine out", "Side thrusters out", "Checkpoint to go"])
 OUTPUT_NAMES = ["Throttle", "Engine angle", "Side thrusters"]
-EDGES_PER_LAYER = 260
+EDGES_PER_LAYER = 260     # connections drawn per layer at normal zoom; zooming in shows more
+MAX_ZOOM = 20.0
 GRAPH_H = 200             # height of the graph strip under the diagram
 DEGREE = 5                # polynomial degree; 5 matched every one-input curve we tried to within 0.02
 
@@ -63,13 +64,25 @@ def formula(coef):
     return out + "".join((" − " if neg else " + ") + mag for neg, mag in terms[1:])
 
 
+def seg_dist(p, a, b):
+    """Distance from point p to each segment a[n]-b[n]."""
+    ab = b - a
+    t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0, 1)
+    return np.hypot(*(a + ab * t[:, None] - p).T)
+
+
 class BrainView:
     def __init__(self, inputs=INPUT_NAMES, outputs=OUTPUT_NAMES, last="clip", label=rocket_label):
         self.inputs, self.outputs, self.last, self.label = inputs, outputs, last, label
-        self.weights_id = None
+        self.weights_id = self.edges_key = None
         self.edges = []
         self.hover = None
         self.pick = [0, 0]                # the input and output the graph shows
+        self.zoom, self.pan = 1.0, np.zeros(2)
+        self.live = True                  # lines show what flows right now (weight x value), not just weight
+        self.drag = None                  # mouse position where a drag started, while it is held
+        self.rect = self.live_btn = pygame.Rect(0, 0, 0, 0)
+        self.edge_hover = None
 
     def layer_names(self, n_layers):
         hidden = [f"Hidden layer {i}" for i in range(1, n_layers)]
@@ -92,7 +105,7 @@ class BrainView:
         pos = []
         for li, n in enumerate(sizes):
             x = left + (right - left) * li / (cols - 1)
-            top, bottom = rect.top + 30, rect.bottom - 20     # clear of the column titles
+            top, bottom = rect.top + 30, rect.bottom - 46     # clear of the column titles and the controls
             if n == 1:
                 ys = [(top + bottom) / 2]
             else:
@@ -102,20 +115,63 @@ class BrainView:
             pos.append([(x, y) for y in ys])
         return pos
 
-    def strongest_edges(self, layers):
-        if self.weights_id is layers:
+    def strongest_edges(self, layers, acts, k):
+        """Per layer: (from, to, weight, strength 0-1) for the k strongest connections. Strength is |weight| or,
+        in live mode, |weight x the value coming in|, so the lines show what the brain is using right now."""
+        key = (k, self.live)
+        if not self.live and self.weights_id is layers and self.edges_key == key:
             return self.edges
-        self.weights_id = layers          # keep the object itself: a bare id() can be reused after it is freed
+        self.weights_id, self.edges_key = layers, key   # keep the object itself: a bare id() can be reused
         self.edges = []
         for li, (w, _) in enumerate(layers):
-            flat = np.abs(w).ravel()
-            k = min(EDGES_PER_LAYER, flat.size)
-            top = np.argpartition(flat, -k)[-k:]
-            biggest = flat[top].max() or 1.0
-            for idx in top:
-                i, j = divmod(int(idx), w.shape[1])
-                self.edges.append((li, i, j, float(w[i, j]), float(flat[idx] / biggest)))
+            flow = np.abs(w * np.asarray(acts[li])[:, None]) if self.live else np.abs(w)
+            flat = flow.ravel()
+            n = min(k, flat.size)
+            top = np.argpartition(flat, -n)[-n:]
+            i, j = np.divmod(top, w.shape[1])
+            sign = np.sign(w[i, j] * (acts[li][i] if self.live else 1))
+            self.edges.append((i, j, w[i, j], sign * flat[top] / (flat[top].max() or 1.0)))
         return self.edges
+
+    def to_screen(self, p):
+        """Diagram point at normal zoom to where it is now."""
+        c = np.array(self.rect.center, dtype=float)
+        return c + (np.asarray(p, dtype=float) - c) * self.zoom + self.pan
+
+    def zoom_at(self, mouse, factor):
+        """Zoom by factor keeping the point under the mouse where it is."""
+        z = float(min(max(self.zoom * factor, 1.0), MAX_ZOOM))
+        m = np.asarray(mouse, dtype=float) - self.rect.center
+        self.pan = m - (m - self.pan) * (z / self.zoom)
+        self.zoom = z
+        self.clamp_pan()
+
+    def clamp_pan(self):
+        lim = (self.zoom - 1) * np.array(self.rect.size) / 2      # never drag the diagram's edge into view
+        self.pan = np.clip(self.pan, -lim, lim)
+
+    def handle(self, e):
+        """Scroll zooms, dragging pans, a click without a drag picks a dot for the graph, L toggles live
+        signal, 0 resets the zoom."""
+        if e.type == pygame.MOUSEWHEEL and self.rect.collidepoint(pygame.mouse.get_pos()):
+            self.zoom_at(pygame.mouse.get_pos(), 1.2 ** e.y)
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and self.rect.collidepoint(e.pos):
+            self.drag = e.pos
+        elif e.type == pygame.MOUSEMOTION and self.drag:
+            self.pan = self.pan + e.rel
+            self.clamp_pan()
+        elif e.type == pygame.MOUSEBUTTONUP and e.button == 1 and self.drag:
+            moved = abs(e.pos[0] - self.drag[0]) + abs(e.pos[1] - self.drag[1])
+            self.drag = None
+            if moved < 5:
+                if self.live_btn.collidepoint(e.pos):
+                    self.live = not self.live
+                else:
+                    self.click()
+        elif e.type == pygame.KEYDOWN and e.key == pygame.K_l:
+            self.live = not self.live
+        elif e.type == pygame.KEYDOWN and e.key in (pygame.K_0, pygame.K_KP0):
+            self.zoom, self.pan = 1.0, np.zeros(2)
 
     def click(self):
         """Clicking an input or output dot picks it for the graph."""
@@ -127,49 +183,99 @@ class BrainView:
     def draw(self, scr, full, layers, obs, mouse, fonts):
         f_small, f_med = fonts
         pygame.draw.rect(scr, T.panel, full)
-        rect = pygame.Rect(full.x, full.y, full.w, full.h - GRAPH_H)
+        rect = self.rect = pygame.Rect(full.x, full.y, full.w, full.h - GRAPH_H)
+        self.clamp_pan()                  # the window may have been resized
         self.n_layers = len(layers)
         self.pick = [min(self.pick[0], layers[0][0].shape[0] - 1), min(self.pick[1], layers[-1][0].shape[1] - 1)]
         acts = self.forward(layers, obs)
-        pos = self.layout(layers, rect)
+        pos = [self.to_screen(p) for p in self.layout(layers, rect)]
         names = self.layer_names(len(layers))
-        for li, i, j, w, m in self.strongest_edges(layers):
-            a, b = pos[li][i], pos[li + 1][j]
-            pygame.draw.aaline(scr, mix(T.pos if w > 0 else T.neg, 0.15 + 0.6 * m), a, b)
-        # columns, titles
-        for li, pts in enumerate(pos):
-            x = pts[0][0]
-            t = f_small.render(names[li].split(" (")[0], True, T.muted)
-            scr.blit(t, t.get_rect(midbottom=(x, rect.top + 16)))
+        scr.set_clip(rect)
+        drawn, best_edge = [], (6.0, None)   # an edge counts as hovered within 6 px
+        k = int(EDGES_PER_LAYER * self.zoom ** 0.5)
+        for li, (ii, jj, ww, mm) in enumerate(self.strongest_edges(layers, acts, k)):
+            a, b = pos[li][ii], pos[li + 1][jj]
+            lo, hi = np.minimum(a, b), np.maximum(a, b)
+            seen = (hi[:, 0] >= rect.left) & (lo[:, 0] <= rect.right) & (hi[:, 1] >= rect.top) & (lo[:, 1] <= rect.bottom)
+            for n in np.flatnonzero(seen):
+                pygame.draw.aaline(scr, mix(T.pos if mm[n] > 0 else T.neg, 0.15 + 0.6 * abs(mm[n])), a[n], b[n])
+            if seen.any():
+                d = seg_dist(np.asarray(mouse, dtype=float), a[seen], b[seen])
+                n = int(d.argmin())
+                if d[n] < best_edge[0]:
+                    at = np.flatnonzero(seen)[n]
+                    best_edge = (float(d[n]), (li, int(ii[at]), int(jj[at])))
         hover, best = None, 9.0
         for li, pts in enumerate(pos):
-            for k, (x, y) in enumerate(pts):
-                v = float(acts[li][k])
+            gap = pts[1][1] - pts[0][1] if len(pts) > 1 else 99.0
+            r = 6 if li in (0, len(pos) - 1) else int(min(3 + gap / 6, 7))
+            for k_, (x, y) in enumerate(pts):
+                if not rect.inflate(20, 20).collidepoint(x, y):
+                    continue
+                v = float(acts[li][k_])
                 col = mix(T.pos if v > 0 else T.neg, 0.25 + 0.75 * min(abs(v), 1.0))
-                r = 6 if li in (0, len(pos) - 1) else 3
                 pygame.draw.circle(scr, col, (int(x), int(y)), r)
-                picked = (li, k) in ((0, self.pick[0]), (len(pos) - 1, self.pick[1]))
+                picked = (li, k_) in ((0, self.pick[0]), (len(pos) - 1, self.pick[1]))
                 pygame.draw.circle(scr, T.ink if picked else T.muted, (int(x), int(y)), r + picked, 1 + picked)
+                if 0 < li < len(pos) - 1 and gap >= 16:          # zoomed in: show what each neuron is doing
+                    t = f_small.render(f"{v:+.2f}", True, T.muted)
+                    scr.blit(t, t.get_rect(midleft=(x + r + 4, y)))
                 d = ((mouse[0] - x) ** 2 + (mouse[1] - y) ** 2) ** 0.5
                 if d < best:
-                    hover, best = (li, k), d
-        # labels for inputs and outputs
-        for k, (x, y) in enumerate(pos[0]):
-            if k % 2 == 0 or len(pos[0]) < 30:
-                t = f_small.render(self.name_of(names, 0, k), True, T.muted)
+                    hover, best = (li, k_), d
+        # labels for inputs and outputs: every one once there is room
+        gap = pos[0][1][1] - pos[0][0][1] if len(pos[0]) > 1 else 99.0
+        step = max(1, int(np.ceil(12 / gap)))
+        for k_, (x, y) in enumerate(pos[0]):
+            if k_ % step == 0 and rect.top < y < rect.bottom:
+                t = f_small.render(self.name_of(names, 0, k_), True, T.muted)
                 scr.blit(t, t.get_rect(midright=(x - 10, y)))
-        for k, (x, y) in enumerate(pos[-1]):
-            v = float(acts[-1][k])
-            t = f_med.render(self.label(k, v), True, T.ink)
+        for k_, (x, y) in enumerate(pos[-1]):
+            v = float(acts[-1][k_])
+            t = f_med.render(self.label(k_, v), True, T.ink)
             scr.blit(t, t.get_rect(midleft=(x + 12, y)))
-        self.hover = hover if best < 9.0 else None
+        self.hover = hover if best < 9.0 and rect.collidepoint(mouse) else None
+        self.edge_hover = best_edge[1] if not self.hover and rect.collidepoint(mouse) else None
+        if self.edge_hover:
+            li, i, j = self.edge_hover
+            pygame.draw.line(scr, T.ink, pos[li][i], pos[li + 1][j], 2)
+        pygame.draw.rect(scr, T.panel, (rect.x, rect.y, rect.w, 22))      # titles stay readable when zoomed
+        for li, pts in enumerate(pos):
+            t = f_small.render(names[li].split(" (")[0], True, T.muted)
+            scr.blit(t, t.get_rect(midbottom=(pts[0][0], rect.top + 18)))
+        self.draw_controls(scr, rect, f_small)
+        scr.set_clip(None)
         self.draw_graph(scr, pygame.Rect(full.x + 16, rect.bottom, full.w - 32, GRAPH_H - 12), layers, obs, names,
                         fonts)
         if self.hover:
-            li, k = self.hover
-            x, y = pos[li][k]
+            li, k_ = self.hover
+            x, y = pos[li][k_]
             pygame.draw.circle(scr, T.ink, (int(x), int(y)), 9, 2)
-            self.tooltip(scr, full, mouse, self.describe(layers, acts, names, li, k), f_small)
+            self.tooltip(scr, full, mouse, self.describe(layers, acts, names, li, k_), f_small)
+        elif self.edge_hover:
+            self.tooltip(scr, full, mouse, self.describe_edge(layers, acts, names, *self.edge_hover), f_small)
+
+    def draw_controls(self, scr, rect, font):
+        """Live signal toggle and a hint, bottom left of the diagram."""
+        pygame.draw.rect(scr, T.panel, (rect.x, rect.bottom - 40, rect.w, 40))
+        label = font.render(f"Live signal: {'On' if self.live else 'Off'}", True,
+                            T.btn_on_text if self.live else T.ink)
+        self.live_btn = pygame.Rect(rect.x + 12, rect.bottom - 34, label.get_width() + 20, 26)
+        pygame.draw.rect(scr, T.btn_on if self.live else T.btn, self.live_btn, border_radius=4)
+        pygame.draw.rect(scr, T.btn_line, self.live_btn, 1, border_radius=4)
+        scr.blit(label, label.get_rect(center=self.live_btn.center))
+        zoom = f"Zoom {self.zoom:.1f}x. " if self.zoom > 1 else ""
+        hint = font.render(f"{zoom}Scroll to zoom, drag to move, 0 to reset", True, T.muted)
+        scr.blit(hint, hint.get_rect(midleft=(self.live_btn.right + 12, self.live_btn.centery)))
+
+    def describe_edge(self, layers, acts, names, li, i, j):
+        w = float(layers[li][0][i, j])
+        v = float(acts[li][i])
+        return ["Connection",
+                f"{self.name_of(names, li, i)} → {self.name_of(names, li + 1, j)}",
+                f"Weight: {w:+.3f}",
+                f"Signal now: {v:+.2f} x {w:+.2f} = {v * w:+.2f}",
+                "Positive pushes the next dot up, negative pushes it down"]
 
     def draw_graph(self, scr, box, layers, obs, names, fonts):
         """The picked output against the picked input: the real curve, and a polynomial drawn over it."""

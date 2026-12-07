@@ -21,6 +21,7 @@ OUTPUT_NAMES = ["Throttle", "Engine angle", "Side thrusters"]
 EDGES_PER_LAYER = 260     # connections drawn per layer at normal zoom; zooming in shows more
 MAX_ZOOM = 20.0
 GRAPH_H = 200             # height of the graph strip under the diagram
+CHAIN_WIDTH = 6           # a traced chain keeps this many strongest links per layer on each side
 DEGREE = 5                # polynomial degree; 5 matched every one-input curve we tried to within 0.02
 
 SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
@@ -83,6 +84,7 @@ class BrainView:
         self.drag = None                  # mouse position where a drag started, while it is held
         self.rect = self.live_btn = pygame.Rect(0, 0, 0, 0)
         self.edge_hover = None
+        self.focus = None                 # (layer, index) of the dot whose chain is traced, or None
 
     def layer_names(self, n_layers):
         hidden = [f"Hidden layer {i}" for i in range(1, n_layers)]
@@ -173,8 +175,30 @@ class BrainView:
         elif e.type == pygame.KEYDOWN and e.key in (pygame.K_0, pygame.K_KP0):
             self.zoom, self.pan = 1.0, np.zeros(2)
 
+    def chain(self, layers, acts, li, k):
+        """The strongest paths through dot k of layer li: per layer, the CHAIN_WIDTH strongest links into the
+        dots found so far (walking back to the inputs) and out of them (walking on to the outputs).
+        Returns {layer: (from, to)} index arrays."""
+        flow = lambda l: np.abs(layers[l][0] * np.asarray(acts[l])[:, None]) if self.live else np.abs(layers[l][0])
+        out, back, fwd = {}, np.array([k]), np.array([k])
+        for l in range(li - 1, -1, -1):
+            f = flow(l)[:, back]
+            top = np.argsort(-f, axis=None)[:CHAIN_WIDTH]
+            i, j = np.unravel_index(top, f.shape)
+            out[l] = (i, back[j])
+            back = np.unique(i)
+        for l in range(li, len(layers)):
+            f = flow(l)[fwd]
+            top = np.argsort(-f, axis=None)[:CHAIN_WIDTH]
+            i, j = np.unravel_index(top, f.shape)
+            out[l] = (fwd[i], j)
+            fwd = np.unique(j)
+        return out
+
     def click(self):
-        """Clicking an input or output dot picks it for the graph."""
+        """Clicking a dot traces its chain (click it again or empty space to stop); input and output dots
+        are also picked for the graph."""
+        self.focus = self.hover if self.hover != self.focus else None
         if self.hover and self.hover[0] == 0:
             self.pick[0] = self.hover[1]
         elif self.hover and self.hover[0] == self.n_layers:
@@ -190,6 +214,8 @@ class BrainView:
         acts = self.forward(layers, obs)
         pos = [self.to_screen(p) for p in self.layout(layers, rect)]
         names = self.layer_names(len(layers))
+        if self.focus and (self.focus[0] >= len(pos) or self.focus[1] >= len(pos[self.focus[0]])):
+            self.focus = None             # a different brain is showing
         scr.set_clip(rect)
         drawn, best_edge = [], (6.0, None)   # an edge counts as hovered within 6 px
         k = int(EDGES_PER_LAYER * self.zoom ** 0.5)
@@ -198,13 +224,19 @@ class BrainView:
             lo, hi = np.minimum(a, b), np.maximum(a, b)
             seen = (hi[:, 0] >= rect.left) & (lo[:, 0] <= rect.right) & (hi[:, 1] >= rect.top) & (lo[:, 1] <= rect.bottom)
             for n in np.flatnonzero(seen):
-                pygame.draw.aaline(scr, mix(T.pos if mm[n] > 0 else T.neg, 0.15 + 0.6 * abs(mm[n])), a[n], b[n])
+                col = T.line if self.focus else mix(T.pos if mm[n] > 0 else T.neg, 0.15 + 0.6 * abs(mm[n]))
+                pygame.draw.aaline(scr, col, a[n], b[n])
             if seen.any():
                 d = seg_dist(np.asarray(mouse, dtype=float), a[seen], b[seen])
                 n = int(d.argmin())
                 if d[n] < best_edge[0]:
                     at = np.flatnonzero(seen)[n]
                     best_edge = (float(d[n]), (li, int(ii[at]), int(jj[at])))
+        if self.focus:
+            for l, (ii, jj) in self.chain(layers, acts, *self.focus).items():
+                w = layers[l][0][ii, jj] * (np.asarray(acts[l])[ii] if self.live else 1)
+                for a, b, v in zip(pos[l][ii], pos[l + 1][jj], w):
+                    pygame.draw.line(scr, T.pos if v > 0 else T.neg, a, b, 2)
         hover, best = None, 9.0
         for li, pts in enumerate(pos):
             gap = pts[1][1] - pts[0][1] if len(pts) > 1 else 99.0
@@ -223,6 +255,9 @@ class BrainView:
                 d = ((mouse[0] - x) ** 2 + (mouse[1] - y) ** 2) ** 0.5
                 if d < best:
                     hover, best = (li, k_), d
+        if self.focus:
+            x, y = pos[self.focus[0]][self.focus[1]]
+            pygame.draw.circle(scr, T.ink, (int(x), int(y)), 10, 2)
         # labels for inputs and outputs: every one once there is room
         gap = pos[0][1][1] - pos[0][0][1] if len(pos[0]) > 1 else 99.0
         step = max(1, int(np.ceil(12 / gap)))
@@ -265,7 +300,7 @@ class BrainView:
         pygame.draw.rect(scr, T.btn_line, self.live_btn, 1, border_radius=4)
         scr.blit(label, label.get_rect(center=self.live_btn.center))
         zoom = f"Zoom {self.zoom:.1f}x. " if self.zoom > 1 else ""
-        hint = font.render(f"{zoom}Scroll to zoom, drag to move, 0 to reset", True, T.muted)
+        hint = font.render(f"{zoom}Scroll: zoom. Drag: move. 0: reset. Click a dot: trace its chain.", True, T.muted)
         scr.blit(hint, hint.get_rect(midleft=(self.live_btn.right + 12, self.live_btn.centery)))
 
     def describe_edge(self, layers, acts, names, li, i, j):

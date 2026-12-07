@@ -50,3 +50,17 @@ def test_live_signal_ignores_connections_from_silent_inputs():
     (i, j, _, _), = v.strongest_edges([(w, np.zeros(2))], [np.array([0.0, 1.0])], 1)
     assert (i[0], j[0]) == (0, 0)
     assert np.allclose(seg_dist(np.array([5.0, 3.0]), np.array([[0.0, 0.0]]), np.array([[10.0, 0.0]])), 3.0)
+
+
+def test_chain_runs_from_inputs_through_the_dot_to_outputs():
+    from rocketlander.brainview import CHAIN_WIDTH, BrainView
+    rng = np.random.default_rng(1)
+    layers = [(rng.normal(size=(10, 20)), np.zeros(20)), (rng.normal(size=(20, 20)), np.zeros(20)),
+              (rng.normal(size=(20, 3)), np.zeros(3))]
+    v = BrainView()
+    acts = v.forward(layers, rng.normal(size=10))
+    ch = v.chain(layers, acts, 1, 4)              # dot 4 of hidden layer 1
+    assert sorted(ch) == [0, 1, 2]
+    assert set(ch[0][1]) == {4} and set(ch[1][0]) == {4}   # everything meets at the clicked dot
+    assert set(ch[2][0]) <= set(ch[1][1])          # and carries on from where the last layer ended
+    assert all(len(i) <= CHAIN_WIDTH for i, _ in ch.values())

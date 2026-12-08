@@ -24,6 +24,7 @@ pub const CKPT_EVERY: u64 = 100_000;
 pub const EXAM_ROCKETS: usize = 128;
 pub const WORSE: f64 = 0.25;
 pub const SLIP: f64 = 0.1;
+pub const GIVE_UP: u32 = 3; // after this many put-backs in a row the last good score was likely a fluke
 pub const FOCUS_SHARE: f64 = 0.8;
 pub const WEAK_FLOOR: f64 = 0.05;
 
@@ -272,7 +273,8 @@ pub struct Trainer {
     pub sps: f64,
     workers: Vec<EnvSet>,
     lock: Option<std::fs::File>,
-    good: Option<(Vec<Tensor>, f64, usize)>, // weights, exam score and level of the last brain that passed the exam
+    pub good: Option<(Vec<Tensor>, f64, usize)>, // weights, exam score and level of the last brain that passed the exam
+    pub put_backs: u32,                          // put-backs in a row since the last good brain was set
     rng: Rng,
     log: Box<dyn FnMut(String) + Send>,
 }
@@ -314,6 +316,7 @@ impl Trainer {
             workers: vec![],
             lock: None,
             good: None,
+            put_backs: 0,
             rng: Rng::new(seed ^ 0x5eed),
             log,
         };
@@ -529,21 +532,45 @@ impl Trainer {
 
     /// Put back the last good brain if this one flies much worse on the exam; else maybe make it the last good one.
     pub fn guard(&mut self) {
-        let (score, level) = (self.exam(), self.level());
+        let score = self.exam();
+        self.judge(score);
+    }
+
+    /// The guard's decision for one exam score. A lucky test flight can make one brain look far better than
+    /// anything PPO makes after it; after GIVE_UP put-backs in a row the new brain is trusted instead.
+    pub fn judge(&mut self, score: f64) {
+        let level = self.level();
         match &self.good {
+            Some((_, g, l)) if *l == level && score < g - WORSE && self.put_backs >= GIVE_UP => {
+                let msg = format!(
+                    "The last good brain's {:.0}% looks like a lucky test flight (put back {} times in a row), \
+                     so training carries on from the new brain ({:.0}%).",
+                    g * 100.0,
+                    self.put_backs,
+                    score * 100.0
+                );
+                (self.log)(msg);
+                self.good = Some((self.agent.params.clone(), score, level));
+                self.put_backs = 0;
+            }
             Some((w, g, l)) if *l == level && score < g - WORSE => {
                 for (p, q) in self.agent.params.iter_mut().zip(w) {
                     p.data.copy_from_slice(&q.data);
                 }
-                (self.log)(format!(
+                let msg = format!(
                     "PPO was making the brain worse ({:.0}% landed on the test flight, down from {:.0}%), \
-                    so the last good brain was put back.",
+                     so the last good brain was put back.",
                     score * 100.0,
                     g * 100.0
-                ));
+                );
+                (self.log)(msg);
+                self.put_backs += 1;
             }
             Some((_, g, l)) if *l == level && score < g - SLIP => {}
-            _ => self.good = Some((self.agent.params.clone(), score, level)),
+            _ => {
+                self.good = Some((self.agent.params.clone(), score, level));
+                self.put_backs = 0;
+            }
         }
     }
 }

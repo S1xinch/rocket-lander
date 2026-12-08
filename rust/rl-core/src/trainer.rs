@@ -2,11 +2,13 @@
 //! that share the brain read-only while they fly; the learner then updates it alone.
 
 use crate::brain;
+use crate::es::{self, Es};
 use crate::levels::{LEVEL_NAMES, Rng, TOP_LEVEL, make_level, respawn};
 use crate::nn::{Tensor, forward};
 use crate::npz;
 use crate::ppo::{Agent, Batch, GAMMA, Stats, gae};
 use crate::route::RouteMap;
+use crate::sac::{CPU_SETUP, Sac};
 use crate::sim::{ACT_DIM, Cfg, Level, OBS_DIM, Outcome, Rocket};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -32,6 +34,7 @@ pub const WEAK_FLOOR: f64 = 0.05;
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub cfg: Cfg,
+    pub method: Method,
     pub focus_level: usize,     // Training Replay's "Train on this level"; 0 = normal training
     pub sandbox: Option<Level>, // the Sandbox tab's scenario to drill, flown as level 0
 }
@@ -50,7 +53,43 @@ impl Options {
             Value::Null => None,
             v => Some(Level::from_json(v, &cfg)?),
         };
-        Ok(Options { cfg, focus_level: o["focus_level"].as_u64().unwrap_or(0) as usize, sandbox })
+        Ok(Options {
+            cfg,
+            method: Method::parse(o["method"].as_str().unwrap_or("ppo")),
+            focus_level: o["focus_level"].as_u64().unwrap_or(0) as usize,
+            sandbox,
+        })
+    }
+}
+
+/// One flight's layout, from EnvSet::choose.
+#[derive(Clone)]
+pub struct Pick {
+    pub n: usize,
+    slot: usize,
+    pub level: Level,
+    pub route: RouteMap,
+}
+
+/// The learning method (Settings' "Learning method"). All three train the same actor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Method {
+    #[default]
+    Ppo,
+    Es,
+    Sac,
+}
+
+impl Method {
+    pub fn parse(s: &str) -> Method {
+        match s {
+            "es" => Method::Es,
+            "sac" => Method::Sac,
+            _ => Method::Ppo,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        ["PPO", "Evolution", "SAC"][self as usize]
     }
 }
 
@@ -61,8 +100,8 @@ pub struct EnvSet {
     pub rates: HashMap<usize, f64>,
     pub rockets: Vec<Rocket>,
     pub levels: Vec<usize>,
-    pool: HashMap<usize, Vec<(Level, RouteMap)>>, // level -> ready-made layouts with their route maps
-    opts: Options,
+    pub(crate) pool: HashMap<usize, Vec<(Level, RouteMap)>>, // level -> ready-made layouts with their route maps
+    pub(crate) opts: Options,
 }
 
 impl EnvSet {
@@ -111,14 +150,14 @@ impl EnvSet {
         cdf.iter().position(|&c| c > u).unwrap_or(cdf.len() - 1) + 1
     }
 
-    /// A new flight for rocket i. Layouts come from a pool so their route maps (the slow part) get reused;
-    /// each reuse gets a fresh start position, and the pool slowly refreshes.
-    fn fresh(&mut self, i: usize) -> Rocket {
+    /// A layout for a new flight: its level number, the level with a fresh start, and its pooled route map.
+    /// Layouts come from a pool so their route maps (the slow part) get reused; each reuse gets a fresh start
+    /// position, and the pool slowly refreshes.
+    pub fn choose(&mut self) -> Pick {
         let cfg = self.opts.cfg;
         let n = self.pick();
-        self.levels[i] = n;
         let pool = self.pool.entry(n).or_default();
-        let k = if n == 0 {
+        let slot = if n == 0 {
             // the Sandbox scenario: one layout, flown from the start spot it was given
             if pool.is_empty() {
                 pool.push((self.opts.sandbox.clone().unwrap(), RouteMap::new(&cfg)));
@@ -138,20 +177,32 @@ impl EnvSet {
         } else {
             self.rng.integers(0, pool.len() as i64) as usize
         };
-        let (layout, route) = self.pool[&n][k].clone();
-        let mut lv = layout;
+        let (mut level, route) = self.pool[&n][slot].clone();
         if n == 0 {
-            let spot = (lv.spawn, lv.spawn_v, lv.spawn_angle);
-            respawn(&mut lv, 0, &mut self.rng, &cfg); // engine failures and, if Settings ask, random start spots
+            let spot = (level.spawn, level.spawn_v, level.spawn_angle);
+            respawn(&mut level, 0, &mut self.rng, &cfg); // engine failures and, if Settings ask, random start spots
             if !cfg.random_spawn {
-                (lv.spawn, lv.spawn_v, lv.spawn_angle) = spot;
+                (level.spawn, level.spawn_v, level.spawn_angle) = spot;
             }
         } else {
-            respawn(&mut lv, n, &mut self.rng, &cfg);
+            respawn(&mut level, n, &mut self.rng, &cfg);
         }
-        let r = Rocket::with_route(lv, cfg, route);
-        self.pool.get_mut(&n).unwrap()[k].1 = r.route.clone(); // keep the built map for the next rocket here
+        Pick { n, slot, level, route }
+    }
+
+    /// The rocket for a pick; the route map it builds goes back to the pool for the next rocket on this layout.
+    pub fn launch(&mut self, p: &Pick) -> Rocket {
+        let r = Rocket::with_route(p.level.clone(), self.opts.cfg, p.route.clone());
+        if let Some(e) = self.pool.get_mut(&p.n).and_then(|v| v.get_mut(p.slot)) {
+            e.1 = r.route.clone();
+        }
         r
+    }
+
+    fn fresh(&mut self, i: usize) -> Rocket {
+        let p = self.choose();
+        self.levels[i] = p.n;
+        self.launch(&p)
     }
 
     pub fn reset_many(&mut self, idxs: &[usize]) {
@@ -275,6 +326,9 @@ pub struct Trainer {
     lock: Option<std::fs::File>,
     pub good: Option<(Vec<Tensor>, f64, usize)>, // weights, exam score and level of the last brain that passed the exam
     pub put_backs: u32,                          // put-backs in a row since the last good brain was set
+    good_std: Option<Tensor>,                    // SAC's noise level with the last good brain
+    pub es: Option<Es>,
+    pub sac: Option<Sac>,
     rng: Rng,
     log: Box<dyn FnMut(String) + Send>,
 }
@@ -289,7 +343,8 @@ impl Trainer {
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(brain_dir.join("checkpoints"))?;
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let n_workers = n_workers.unwrap_or((cpus - 1).clamp(1, 32));
+        // ES and SAC fly one big batch in one thread
+        let n_workers = if opts.method == Method::Ppo { n_workers.unwrap_or((cpus - 1).clamp(1, 32)) } else { 1 };
         // split one fixed-size learning round across the workers instead of growing it with them
         let envs_per_worker = (BATCH_TARGET.div_ceil(n_workers * ROLLOUT_STEPS)).max(2);
         let seed = seed.unwrap_or_else(|| {
@@ -317,11 +372,36 @@ impl Trainer {
             lock: None,
             good: None,
             put_backs: 0,
+            good_std: None,
+            es: None,
+            sac: None,
             rng: Rng::new(seed ^ 0x5eed),
             log,
         };
         t.load()?;
-        t.window = PASS_WINDOW.max(t.rockets());
+        match t.opts.method {
+            Method::Ppo => {}
+            Method::Es => t.es = Some(Es::new(&t.agent, Rng::new(seed))),
+            Method::Sac => {
+                let mut sac = Sac::new(&t.agent, Rng::new(seed), CPU_SETUP, seed);
+                let (path, steps) = (t.sac_path(), t.get("timesteps"));
+                let why = if path.exists() { sac.load(&path, steps) } else { String::new() };
+                if !why.is_empty() {
+                    (t.log)(format!(
+                        "SAC's saved critics couldn't be used ({why}), so they start fresh. The brain itself is kept."
+                    ));
+                }
+                if sac.hold > 0 && steps > 0 {
+                    (t.log)("SAC is taking over this brain: its critics learn first, then it keeps the brain close to how it \
+                        flies now while it takes over."
+                        .into());
+                }
+                t.sac = Some(sac);
+            }
+        }
+        // thousands of rockets finish 150 flights a level in a blink; let the window cover a round of every rocket
+        let counted = if t.opts.method == Method::Es { t.rockets() / es::CLEAN } else { t.rockets() };
+        t.window = PASS_WINDOW.max(counted);
         let saved = t.progress["hist"].as_object().cloned().unwrap_or_default();
         for (k, v) in saved {
             // an old Sandbox scenario's results say nothing about the next one
@@ -360,13 +440,20 @@ impl Trainer {
         Ok(())
     }
 
+    pub fn sac_path(&self) -> PathBuf {
+        self.brain.join("sac.npz")
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
+        if let Some(sac) = &self.sac {
+            sac.save(&self.sac_path(), self.get("timesteps"))?;
+        }
         let hist: Map<String, Value> = self.hist.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
         self.progress.insert("hist".into(), Value::Object(hist));
         npz::write(&self.brain.join("state.npz"), &self.agent.state())?;
         brain::save_json(&self.brain.join("progress.json"), &Value::Object(self.progress.clone()))?;
         brain::save_shape(&self.brain, &self.agent.hidden)?;
-        self.agent.export_policy(&self.brain.join("policy.npz"), &self.meta(), true)
+        self.agent.export_policy(&self.brain.join("policy.npz"), &self.meta(), self.opts.method == Method::Ppo)
     }
 
     pub fn meta(&self) -> Value {
@@ -393,7 +480,12 @@ impl Trainer {
 
     /// How many rockets fly at once.
     pub fn rockets(&self) -> usize {
-        if self.n_workers <= 1 { LOCAL_ENVS } else { self.n_workers * self.envs_per_worker }
+        match self.opts.method {
+            Method::Es => es::rockets(&self.agent),
+            Method::Sac => CPU_SETUP.envs,
+            Method::Ppo if self.n_workers <= 1 => LOCAL_ENVS,
+            Method::Ppo => self.n_workers * self.envs_per_worker,
+        }
     }
 
     pub fn start_workers(&mut self) -> Result<(), String> {
@@ -440,14 +532,30 @@ impl Trainer {
     }
 
     /// One round: fly, learn, maybe level up.
-    pub fn iterate(&mut self) -> std::io::Result<Stats> {
+    pub fn iterate(&mut self) -> std::io::Result<()> {
         if self.good.is_none() {
             self.guard(); // remember the brain as it came in
         }
         let t0 = Instant::now();
-        let (batch, episodes) = self.collect();
-        let stats = self.learn_ppo(&batch);
-        let n = batch.obs.rows() as u64;
+        let (n, episodes) = match self.opts.method {
+            Method::Ppo => {
+                let (batch, episodes) = self.collect();
+                self.learn_ppo(&batch);
+                (batch.obs.rows() as u64, episodes)
+            }
+            _ => {
+                let (level, rates) = (self.level(), self.rate_map());
+                let envs = &mut self.workers[0];
+                (envs.max_level, envs.rates) = (level, rates);
+                if let Some(es) = &mut self.es {
+                    let (n, eps, _) = es.train(&mut self.agent, envs);
+                    (n, eps)
+                } else {
+                    let (n, eps, _) = self.sac.as_mut().unwrap().train(&mut self.agent, envs);
+                    (n, eps)
+                }
+            }
+        };
         for (level, result) in episodes {
             let ok = result == Outcome::Landed;
             let h = self.hist.entry(level).or_default();
@@ -486,7 +594,7 @@ impl Trainer {
             self.guard();
             self.save()?;
         }
-        Ok(stats)
+        Ok(())
     }
 
     fn learn_ppo(&mut self, batch: &Batch) -> Stats {
@@ -550,16 +658,20 @@ impl Trainer {
                     score * 100.0
                 );
                 (self.log)(msg);
-                self.good = Some((self.agent.params.clone(), score, level));
-                self.put_backs = 0;
+                self.remember_good(score, level);
             }
             Some((w, g, l)) if *l == level && score < g - WORSE => {
                 for (p, q) in self.agent.params.iter_mut().zip(w) {
                     p.data.copy_from_slice(&q.data);
                 }
+                if let (Some(sac), Some(std)) = (&mut self.sac, &self.good_std) {
+                    sac.log_std = std.clone();
+                    sac.take_over(&self.agent);
+                }
                 let msg = format!(
-                    "PPO was making the brain worse ({:.0}% landed on the test flight, down from {:.0}%), \
+                    "{} was making the brain worse ({:.0}% landed on the test flight, down from {:.0}%), \
                      so the last good brain was put back.",
+                    self.opts.method.name(),
                     score * 100.0,
                     g * 100.0
                 );
@@ -567,10 +679,13 @@ impl Trainer {
                 self.put_backs += 1;
             }
             Some((_, g, l)) if *l == level && score < g - SLIP => {}
-            _ => {
-                self.good = Some((self.agent.params.clone(), score, level));
-                self.put_backs = 0;
-            }
+            _ => self.remember_good(score, level),
         }
+    }
+
+    fn remember_good(&mut self, score: f64, level: usize) {
+        self.good = Some((self.agent.params.clone(), score, level));
+        self.good_std = self.sac.as_ref().map(|s| s.log_std.clone());
+        self.put_backs = 0;
     }
 }

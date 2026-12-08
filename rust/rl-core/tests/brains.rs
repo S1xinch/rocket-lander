@@ -103,3 +103,36 @@ fn guard_stops_putting_back_a_brain_that_only_had_a_lucky_test() {
     assert_eq!((tr.good.as_ref().unwrap().1, tr.put_backs), (0.0, 0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn es_and_sac_train_the_same_brain_and_sac_keeps_its_critics() {
+    let dir = scratch("methods");
+    let opts = |m: &str| Options::from_json(&serde_json::json!({ "method": m })).unwrap();
+    let mut es = Trainer::new(&dir, None, Some(1), opts("es"), Box::new(|_| {})).unwrap();
+    assert_eq!((es.n_workers, es.rockets(), es.window), (1, 256, 150));
+    es.start_workers().unwrap();
+    let before = es.agent.params[0].data.clone();
+    es.iterate().unwrap();
+    assert_ne!(es.agent.params[0].data, before, "an ES generation moves the brain");
+    assert!(es.progress["episodes"].as_u64().unwrap() <= 32, "only the un-nudged rockets count");
+    es.save().unwrap();
+    es.stop_workers();
+    let trained = es.agent.params[0].data.clone();
+
+    // SAC takes over a brain another method trained: its critics learn first
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let l = logs.clone();
+    let mut sac = Trainer::new(&dir, None, Some(2), opts("sac"), Box::new(move |m| l.lock().unwrap().push(m))).unwrap();
+    assert_eq!(sac.agent.params[0].data, trained);
+    assert!(sac.sac.as_ref().unwrap().hold > 0);
+    assert!(logs.lock().unwrap().iter().any(|m| m.contains("SAC is taking over")));
+    sac.start_workers().unwrap();
+    sac.iterate().unwrap();
+    sac.save().unwrap();
+    sac.stop_workers();
+    assert!(dir.join("sac.npz").exists());
+    // saved at the brain's current steps, so the next SAC run trusts its critics straight away
+    let again = Trainer::new(&dir, None, Some(3), opts("sac"), Box::new(|_| {})).unwrap();
+    assert_eq!(again.sac.as_ref().unwrap().hold, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

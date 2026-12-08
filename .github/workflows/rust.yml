@@ -49,6 +49,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p rocket-lander
+      - name: Unit tests on this system (file locks and swaps behave differently on Windows)
+        run: cargo test --release -p rl-core --lib && cargo test --release -p rocket-lander
       - name: The updater can swap the exe while the app runs
         if: runner.os == 'Windows'
         run: |

@@ -327,7 +327,13 @@ pub fn ray_distances(ox: f64, oy: f64, rects: &[Rect]) -> [f64; N_RAYS] {
 }
 
 #[inline(always)]
-fn rays(ox: f64, oy: f64, rects: &[Rect], min: impl Fn(f64, f64) -> f64, max: impl Fn(f64, f64) -> f64) -> [f64; N_RAYS] {
+fn rays(
+    ox: f64,
+    oy: f64,
+    rects: &[Rect],
+    min: impl Fn(f64, f64) -> f64,
+    max: impl Fn(f64, f64) -> f64,
+) -> [f64; N_RAYS] {
     let inv = ray_inv();
     let mut best = [f64::INFINITY; N_RAYS];
     // rects outside, rays inside: the same min order per ray, but the 16 rays run side by side (SIMD)

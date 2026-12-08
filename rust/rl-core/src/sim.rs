@@ -309,30 +309,46 @@ pub fn softness(vy: f64, vx_rel: f64, angle: f64) -> f64 {
     0.6 * (1.0 - vy.abs() / SAFE_VY) + 0.2 * (1.0 - vx_rel.abs() / SAFE_VX) + 0.2 * (1.0 - angle.abs() / SAFE_ANGLE)
 }
 
-/// Ray directions: np.linspace(0, 2pi, N_RAYS, endpoint=False) is i * (2pi / N).
-fn ray_dirs() -> [(f64, f64); N_RAYS] {
-    let step = 2.0 * PI / N_RAYS as f64;
-    std::array::from_fn(|i| {
-        let a = i as f64 * step;
-        (a.cos(), a.sin())
+/// Ray directions: np.linspace(0, 2pi, N_RAYS, endpoint=False) is i * (2pi / N). Worked out once.
+fn ray_dirs() -> &'static [(f64, f64); N_RAYS] {
+    static DIRS: std::sync::OnceLock<[(f64, f64); N_RAYS]> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let step = 2.0 * PI / N_RAYS as f64;
+        std::array::from_fn(|i| {
+            let a = i as f64 * step;
+            (a.cos(), a.sin())
+        })
     })
 }
 
 pub fn ray_distances(ox: f64, oy: f64, rects: &[Rect]) -> [f64; N_RAYS] {
-    ray_dirs().map(|(dx, dy)| {
-        let ix = if dx.abs() < 1e-9 { 1e9 } else { 1.0 / dx };
-        let iy = if dy.abs() < 1e-9 { 1e9 } else { 1.0 / dy };
-        let mut best = f64::INFINITY;
-        for r in rects {
+    // From a finite spot no slab time is NaN, so numpy's NaN-spreading min/max equal the plain ones (much faster).
+    if ox.is_finite() && oy.is_finite() { rays(ox, oy, rects, pmin, pmax) } else { rays(ox, oy, rects, np_min, np_max) }
+}
+
+#[inline(always)]
+fn rays(ox: f64, oy: f64, rects: &[Rect], min: impl Fn(f64, f64) -> f64, max: impl Fn(f64, f64) -> f64) -> [f64; N_RAYS] {
+    let inv = ray_inv();
+    let mut best = [f64::INFINITY; N_RAYS];
+    // rects outside, rays inside: the same min order per ray, but the 16 rays run side by side (SIMD)
+    for r in rects {
+        for (b, &(ix, iy)) in best.iter_mut().zip(inv) {
             let (tx1, tx2) = ((r[0] - ox) * ix, (r[2] - ox) * ix);
             let (ty1, ty2) = ((r[1] - oy) * iy, (r[3] - oy) * iy);
-            let tmin = np_max(np_min(tx1, tx2), np_min(ty1, ty2));
-            let tmax = np_min(np_max(tx1, tx2), np_max(ty1, ty2));
-            let t = if tmax >= np_max(tmin, 0.0) { np_max(tmin, 0.0) } else { RAY_MAX };
-            best = np_min(best, t);
+            let tmin = max(min(tx1, tx2), min(ty1, ty2));
+            let tmax = min(max(tx1, tx2), max(ty1, ty2));
+            let t = if tmax >= max(tmin, 0.0) { max(tmin, 0.0) } else { RAY_MAX };
+            *b = min(*b, t);
         }
-        np_min(best, RAY_MAX)
-    })
+    }
+    best.map(|b| min(b, RAY_MAX))
+}
+
+/// 1 / ray direction per axis (1e9 for an axis the ray doesn't move along), worked out once.
+fn ray_inv() -> &'static [(f64, f64); N_RAYS] {
+    static INV: std::sync::OnceLock<[(f64, f64); N_RAYS]> = std::sync::OnceLock::new();
+    let inv = |d: f64| if d.abs() < 1e-9 { 1e9 } else { 1.0 / d };
+    INV.get_or_init(|| ray_dirs().map(|(dx, dy)| (inv(dx), inv(dy))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,8 +453,7 @@ impl Rocket {
         if self.cp_left != 0 { self.level.checkpoint } else { None }
     }
 
-    fn body_point(&self, p: [f64; 2]) -> (f64, f64) {
-        let (c, s) = (self.a.cos(), self.a.sin());
+    fn body_point(&self, p: [f64; 2], (c, s): (f64, f64)) -> (f64, f64) {
         (self.x + c * p[0] - s * p[1], self.y + s * p[0] + c * p[1])
     }
 
@@ -592,7 +607,8 @@ impl Rocket {
     }
 
     fn check_contacts(&mut self) {
-        let pts = BODY_PTS.map(|p| self.body_point(p));
+        let cs = (self.a.cos(), self.a.sin());
+        let pts = BODY_PTS.map(|p| self.body_point(p, cs));
         let inside = |(px, py): (f64, f64), r: &Rect| px > r[0] && px < r[2] && py > r[1] && py < r[3];
         let n = self.all_rects.len();
         let pad = self.all_rects[n - 1];
@@ -607,7 +623,7 @@ impl Rocket {
         }
         // only the pad was touched: did we land?
         let lv = &self.level;
-        let legs = LEG_TIPS.map(|p| self.body_point(p));
+        let legs = LEG_TIPS.map(|p| self.body_point(p, cs));
         let [px0, _, px1, _] = lv.pad_rect();
         let legs_on = legs.iter().all(|l| l.0 >= px0) && legs.iter().all(|l| l.0 <= px1);
         let only_legs = !pad_hit[..5].iter().any(|&h| h);

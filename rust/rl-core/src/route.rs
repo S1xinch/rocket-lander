@@ -291,7 +291,7 @@ fn runs(ny: usize, nx: usize, wts: &[Vec<f64>]) -> Vec<(Vec<usize>, Vec<f64>, Ve
     // SHIFTS: 0 up, 1 down, 2 left, 3 right, 4 up-left, 5 up-right, 6 down-left, 7 down-right
     for (lines, f, r) in [(down, 0, 1), (right, 2, 3), (dr, 4, 7), (dl, 5, 6)] {
         for (k, rev) in [(f, false), (r, true)] {
-            let (mut cells, mut csum, mut ends) = (vec![], vec![], vec![]);
+            let (mut cells, mut csum, mut ends) = (Vec::with_capacity(ny * nx), Vec::with_capacity(ny * nx), vec![]);
             for line in &lines {
                 let mut s = 0.0;
                 let mut push = |c: usize| {

@@ -689,3 +689,37 @@ impl Trainer {
         self.put_backs = 0;
     }
 }
+
+/// Change the brain's hidden layers (the Brain tab's brain builder). Growing keeps what it has learned
+/// (nn::grow_mlp); shrinking starts a fresh brain. Returns "same", "grown" or "reset". Training must be stopped.
+pub fn resize_brain(dir: &Path, hidden: &[usize], seed: u64) -> std::io::Result<&'static str> {
+    let old = brain::brain_shape(dir);
+    if hidden == old {
+        return Ok("same");
+    }
+    let state = dir.join("state.npz");
+    if !(state.exists() && crate::nn::can_grow(&old, hidden)) {
+        brain::reset_brain(dir);
+        brain::save_shape(dir, hidden)?;
+        return Ok("reset");
+    }
+    let d = npz::read(&state)?;
+    let n = 2 * (old.len() + 1);
+    let params = (0..2 * n + 1)
+        .map(|i| d.get(&format!("p{i}")).and_then(npz::Array::f32).map(|(s, v)| Tensor::new(s, v.to_vec())))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "state.npz is incomplete"))?;
+    let mut rng = Rng::new(seed);
+    let mut agent = Agent::new(OBS_DIM, ACT_DIM, hidden, &mut rng);
+    let mut grown = crate::nn::grow_mlp(&params[..n], &old, hidden, &mut rng);
+    grown.extend(crate::nn::grow_mlp(&params[n..2 * n], &old, hidden, &mut rng));
+    grown.push(params[2 * n].clone());
+    for (p, q) in agent.params.iter_mut().zip(grown) {
+        p.data = q.data; // fresh optimiser memory: the old one doesn't fit the new shapes
+    }
+    npz::write(&state, &agent.state())?;
+    brain::save_shape(dir, hidden)?;
+    // re-export policy.npz so Watch and the Brain tab use the new shape
+    Trainer::new(dir, Some(1), None, Options::default(), Box::new(|_| {}))?.save()?;
+    Ok("grown")
+}

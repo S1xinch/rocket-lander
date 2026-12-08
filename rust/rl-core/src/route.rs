@@ -134,7 +134,7 @@ impl RouteMap {
             }
         }
         let n = ny * nx;
-        let mut flat = vec![f64::INFINITY; n + 1]; // the grid plus one inf cell that off-grid entries point at
+        let mut flat = vec![f64::INFINITY; n];
         let ty = ((level.pad_top + LAND_HEIGHT) / GRID) as usize;
         let ty = ty.min(ny - 1);
         let (gx0, gx1) = (pad_x - level.pad_w / 2.0 + 0.4, pad_x + level.pad_w / 2.0 - 0.4);
@@ -163,7 +163,7 @@ impl RouteMap {
                 cost[i as usize * nx + j as usize]
             }
         };
-        let mut wts = vec![vec![0.0f64; n + 1]; 8]; // + a trailing 0 for off-grid entries
+        let mut wts = vec![vec![0.0f64; n]; 8];
         for (k, &(dy, dx, step)) in SHIFTS.iter().enumerate() {
             for i in 0..ny {
                 for j in 0..nx {
@@ -174,21 +174,19 @@ impl RouteMap {
         }
         // each line is relaxed end to end in one go, both ways; a few rounds settle the routes that turn
         let runs = runs(ny, nx, &wts);
+        let mut before = vec![0.0; n];
         for _ in 0..4 * (nx + ny) {
-            let before = flat.clone();
-            for (cells, csum) in &runs {
-                let mut m = f64::INFINITY;
-                for (&c, &cs) in cells.iter().zip(csum) {
-                    if c == LINE_START {
-                        m = f64::INFINITY;
-                        continue;
+            before.copy_from_slice(&flat);
+            for (cells, csum, ends) in &runs {
+                let mut start = 0;
+                for &end in ends {
+                    let mut m = f64::INFINITY;
+                    for (&c, &cs) in cells[start..end].iter().zip(&csum[start..end]) {
+                        let v = flat[c];
+                        m = min(m, v - cs);
+                        flat[c] = min(v, m + cs);
                     }
-                    let v = flat[c];
-                    m = np_min_acc(m, v - cs);
-                    let nv = np_min_acc(v, m + cs);
-                    if c < n {
-                        flat[c] = nv;
-                    }
+                    start = end;
                 }
             }
             // running sums can wobble the last bit, so not exact equality (NaN from inf - inf counts as no change)
@@ -268,49 +266,51 @@ impl RouteMap {
     }
 }
 
-/// np.minimum for the sweeps, where NaN would spread (it can't arise here, but numpy would keep it).
-fn np_min_acc(a: f64, b: f64) -> f64 {
-    crate::sim::np_min(a, b)
+/// np.minimum without its NaN check: the sweeps never make NaN (distances are >= 0 or inf, edge sums finite).
+#[inline]
+fn min(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
 }
 
 /// The 8 relaxation runs Python builds from sim._lines: every column, row and both diagonals, each walked
-/// forwards with one edge direction and backwards with the opposite one. Each run is a list of lines,
-/// flattened here into (cells, running edge cost) with the line breaks kept by resetting at each line start.
-fn runs(ny: usize, nx: usize, wts: &[Vec<f64>]) -> Vec<(Vec<usize>, Vec<f64>)> {
-    let n = ny * nx;
-    let off = n; // the trailing inf cell / zero weight, Python's index -1
-    let cell = |i: usize, x: isize| if x >= 0 && (x as usize) < nx { i * nx + x as usize } else { off };
+/// forwards with one edge direction and backwards with the opposite one. Each run is its lines flattened into
+/// (cells, running edge cost, end of each line). Python pads the diagonals with an off-grid inf cell of weight 0;
+/// such a cell changes neither the running minimum nor the sums, so it is left out.
+fn runs(ny: usize, nx: usize, wts: &[Vec<f64>]) -> Vec<(Vec<usize>, Vec<f64>, Vec<usize>)> {
     // lines as cell lists: down (columns), right (rows), down-right and down-left diagonals
     let down: Vec<Vec<usize>> = (0..nx).map(|j| (0..ny).map(|i| i * nx + j).collect()).collect();
     let right: Vec<Vec<usize>> = (0..ny).map(|i| (0..nx).map(|j| i * nx + j).collect()).collect();
+    let diag = |c: usize, dx: isize| -> Vec<usize> {
+        let x = |y: usize| c as isize + dx * y as isize - if dx > 0 { ny as isize - 1 } else { 0 };
+        (0..ny).filter(|&y| (0..nx as isize).contains(&x(y))).map(|y| y * nx + x(y) as usize).collect()
+    };
     let width = nx + ny - 1;
-    let dr: Vec<Vec<usize>> =
-        (0..width).map(|c| (0..ny).map(|y| cell(y, c as isize - (ny as isize - 1) + y as isize)).collect()).collect();
-    let dl: Vec<Vec<usize>> = (0..width).map(|c| (0..ny).map(|y| cell(y, c as isize - y as isize)).collect()).collect();
+    let dr: Vec<Vec<usize>> = (0..width).map(|c| diag(c, 1)).collect();
+    let dl: Vec<Vec<usize>> = (0..width).map(|c| diag(c, -1)).collect();
     let mut out = vec![];
     // SHIFTS: 0 up, 1 down, 2 left, 3 right, 4 up-left, 5 up-right, 6 down-left, 7 down-right
     for (lines, f, r) in [(down, 0, 1), (right, 2, 3), (dr, 4, 7), (dl, 5, 6)] {
         for (k, rev) in [(f, false), (r, true)] {
-            let mut cells = vec![];
-            let mut csum = vec![];
+            let (mut cells, mut csum, mut ends) = (Vec::with_capacity(ny * nx), Vec::with_capacity(ny * nx), vec![]);
             for line in &lines {
-                let ordered: Vec<usize> = if rev { line.iter().rev().copied().collect() } else { line.clone() };
                 let mut s = 0.0;
-                cells.push(LINE_START);
-                csum.push(0.0);
-                for &c in &ordered {
-                    s += if c == off { 0.0 } else { wts[k][c] };
+                let mut push = |c: usize| {
+                    s += wts[k][c];
                     cells.push(c);
                     csum.push(s);
+                };
+                if rev {
+                    line.iter().rev().for_each(|&c| push(c))
+                } else {
+                    line.iter().for_each(|&c| push(c))
                 }
+                ends.push(cells.len());
             }
-            out.push((cells, csum));
+            out.push((cells, csum, ends));
         }
     }
     out
 }
-
-const LINE_START: usize = usize::MAX;
 
 #[cfg(test)]
 mod tests {

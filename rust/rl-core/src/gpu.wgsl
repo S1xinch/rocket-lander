@@ -263,3 +263,35 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     X[U(3) + i] = v;
     X[U(0) + i] -= p.f.x * (m / p.f.y) / (sqrt(v / p.f.z) + bitcast<f32>(U(8)));
 }
+
+// ---- one layer for Evolution's rockets, each with its own nudged weights (gpu.rs Population)
+// u: 0 rockets, 1 in, 2 out, 3 x, 4 y, 5 weights, 6 weight nudges [half][in * out], 7 biases, 8 bias nudges
+//    [half][out], 9 half, 10 tanh; f: 0 sigma
+@compute @workgroup_size(256)
+fn pop_layer(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let e = gid.x + gid.y * nw.x * 256u;
+    let din = U(1);
+    let dout = U(2);
+    if (e >= U(0) * dout) {
+        return;
+    }
+    let j = e / dout;
+    let o = e % dout;
+    let half = U(9);
+    var s = 0.0;
+    var kj = 0u;
+    if (j < 2u * half) {
+        kj = j % half;
+        s = select(-p.f.x, p.f.x, j < half);
+    }
+    var acc = X[U(7) + o] + s * X[U(8) + kj * dout + o];
+    let ew = U(6) + kj * din * dout;
+    for (var i = 0u; i < din; i++) {
+        let w = X[U(5) + i * dout + o] + s * X[ew + i * dout + o];
+        acc += X[U(3) + j * din + i] * w;
+    }
+    if (U(10) != 0u) {
+        acc = tanh_(acc);
+    }
+    X[U(4) + e] = acc;
+}

@@ -17,8 +17,7 @@ pub struct Learner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    pipes: [wgpu::ComputePipeline; 5], // gemm, colsum, gather, ppo_loss, grad_norm + adam below
-    adam: wgpu::ComputePipeline,
+    pipes: [wgpu::ComputePipeline; 7], // one per Pipe, in its order
     error: Arc<Mutex<Option<String>>>,
     arena: Mutex<Option<wgpu::Buffer>>, // kept from round to round; replaced only when it is too small
     pub name: String,
@@ -32,6 +31,7 @@ enum Pipe {
     Loss,
     Norm,
     Adam,
+    Pop,
 }
 
 /// One dispatch: which kernel, its uniform slot, and how many workgroups.
@@ -243,10 +243,9 @@ impl Learner {
                 cache: None,
             })
         };
-        let pipes = ["gemm", "colsum", "gather", "ppo_loss", "grad_norm"].map(pipe);
-        let adam = pipe("adam");
+        let pipes = ["gemm", "colsum", "gather", "ppo_loss", "grad_norm", "adam", "pop_layer"].map(pipe);
         let name = format!("{} ({:?})", info.name, info.backend);
-        let learner = Learner { device, queue, layout, pipes, adam, error, arena: Mutex::new(None), name };
+        let learner = Learner { device, queue, layout, pipes, error, arena: Mutex::new(None), name };
         learner.check()?;
         Ok(learner)
     }
@@ -259,10 +258,7 @@ impl Learner {
     }
 
     fn pipeline(&self, p: Pipe) -> &wgpu::ComputePipeline {
-        match p {
-            Pipe::Adam => &self.adam,
-            p => &self.pipes[p as usize],
-        }
+        &self.pipes[p as usize]
     }
 
     fn submit(&self, arena: &wgpu::Buffer, rec: &Rec) -> Result<(), String> {
@@ -505,6 +501,80 @@ impl Learner {
         let last_p = agent.params.len() - 1;
         agent.params[last_p].data.iter_mut().for_each(|x| *x = x.clamp(-2.5, 0.5));
         Ok(last)
+    }
+}
+
+/// Evolution's rockets, each flying its own nudged copy of the actor: rocket j < half flies p + sigma e[j],
+/// half <= j < 2 half flies p - sigma e[j - half], the rest fly p itself (es.rs Es::train's layout). The
+/// copies are never built: the kernel adds the nudge as it reads each weight.
+pub struct Population<'a> {
+    gpu: &'a Learner,
+    arena: wgpu::Buffer,
+    rec: Rec,
+    obs: usize,
+    out: usize,
+    n: usize,
+    act: usize,
+}
+
+impl Learner {
+    /// `eps[i]` is [half, ..shape of params[i]], as Es::train draws it.
+    pub fn population(
+        &self,
+        params: &[Tensor],
+        eps: &[Vec<f32>],
+        half: usize,
+        n: usize,
+        sigma: f32,
+    ) -> Result<Population<'_>, String> {
+        let mut ar = Arena::default();
+        let p: Vec<usize> = params.iter().map(|t| ar.take(t.data.len())).collect();
+        let e: Vec<usize> = eps.iter().map(|v| ar.take(v.len().max(1))).collect();
+        let sizes: Vec<usize> =
+            std::iter::once(params[0].shape[0]).chain(params.chunks(2).map(|w| w[0].shape[1])).collect();
+        let acts: Vec<usize> = sizes.iter().map(|s| ar.take(n * s)).collect();
+        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("population"),
+            size: (ar.0 * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        for (t, &at) in params.iter().zip(&p) {
+            self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(&t.data));
+        }
+        for (v, &at) in eps.iter().zip(&e) {
+            self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(v));
+        }
+        let mut rec = Rec { ops: vec![], uni: vec![] };
+        let layers = params.len() / 2;
+        for i in 0..layers {
+            let (din, dout) = (sizes[i], sizes[i + 1]);
+            let u = [
+                n,
+                din,
+                dout,
+                acts[i],
+                acts[i + 1],
+                p[2 * i],
+                e[2 * i],
+                p[2 * i + 1],
+                e[2 * i + 1],
+                half,
+                (i < layers - 1) as usize,
+            ];
+            rec.push(Pipe::Pop, &u.map(|x| x as u32), [sigma, 0.0, 0.0, 0.0], groups_1d(n * dout));
+        }
+        self.check()?;
+        Ok(Population { gpu: self, arena, rec, obs: acts[0], out: acts[layers], n, act: sizes[layers] })
+    }
+}
+
+impl Population<'_> {
+    /// Every rocket's mean controls ([n, act]) for their sensors ([n, obs]).
+    pub fn act(&self, obs: &[f32]) -> Result<Vec<f32>, String> {
+        self.gpu.queue.write_buffer(&self.arena, (self.obs * 4) as u64, &f32_bytes(obs));
+        self.gpu.submit(&self.arena, &self.rec)?;
+        self.gpu.read(&self.arena, self.out, self.n * self.act)
     }
 }
 

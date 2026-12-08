@@ -9,6 +9,14 @@ use crate::ppo::Agent;
 use crate::sim::{ACT_DIM, Outcome};
 use crate::trainer::EnvSet;
 
+/// What one generation did: steps flown, (level, result) of the un-nudged rockets, stats.
+pub type Generation = (u64, Vec<(usize, Outcome)>, EsStats);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type Gpu = crate::gpu::Learner;
+#[cfg(target_arch = "wasm32")]
+pub type Gpu = std::convert::Infallible; // no graphics-card learning in the browser yet
+
 pub const SIGMA: f64 = 0.02; // how far each copy is nudged
 pub const CLEAN: usize = 8;
 pub const LR: f64 = 0.01;
@@ -82,7 +90,9 @@ impl Es {
     }
 
     /// One generation: (steps flown, (level, result) of the un-nudged rockets, stats).
-    pub fn train(&mut self, agent: &mut Agent, envs: &mut EnvSet) -> (u64, Vec<(usize, Outcome)>, EsStats) {
+    /// With `gpu`, the rockets' controls come from the graphics card (all copies in one go each step); an error
+    /// there ends the generation early with Err, and nothing is learned from it.
+    pub fn train(&mut self, agent: &mut Agent, envs: &mut EnvSet, gpu: Option<&Gpu>) -> Result<Generation, String> {
         let total = envs.rockets.len();
         let clean = total / CLEAN;
         let half = (total - clean) / 2;
@@ -94,26 +104,34 @@ impl Es {
             .iter()
             .map(|p| (0..half * p.data.len()).map(|_| self.rng.normal() as f32).collect())
             .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pop = gpu.map(|g| g.population(agent.actor(), &eps, half, n, SIGMA as f32)).transpose()?;
+        #[cfg(target_arch = "wasm32")]
+        let pop: Option<()> = gpu.map(|_| ());
         // every rocket's copy of each parameter, rocket-major: p + sigma*e, p - sigma*e, then p itself
-        let nudged: Vec<Vec<f32>> = agent
-            .actor()
-            .iter()
-            .zip(&eps)
-            .map(|(p, e)| {
-                let size = p.data.len();
-                let mut v = Vec::with_capacity(n * size);
-                for sign in [1.0f32, -1.0] {
-                    for k in 0..half {
-                        let ek = &e[k * size..(k + 1) * size];
-                        v.extend(p.data.iter().zip(ek).map(|(pj, ej)| pj + SIGMA as f32 * sign * ej));
+        let nudged: Vec<Vec<f32>> = if pop.is_some() {
+            vec![]
+        } else {
+            agent
+                .actor()
+                .iter()
+                .zip(&eps)
+                .map(|(p, e)| {
+                    let size = p.data.len();
+                    let mut v = Vec::with_capacity(n * size);
+                    for sign in [1.0f32, -1.0] {
+                        for k in 0..half {
+                            let ek = &e[k * size..(k + 1) * size];
+                            v.extend(p.data.iter().zip(ek).map(|(pj, ej)| pj + SIGMA as f32 * sign * ej));
+                        }
                     }
-                }
-                for _ in 0..clean {
-                    v.extend_from_slice(&p.data);
-                }
-                v
-            })
-            .collect();
+                    for _ in 0..clean {
+                        v.extend_from_slice(&p.data);
+                    }
+                    v
+                })
+                .collect()
+        };
 
         // rocket k and k + half share a layout
         let picks: Vec<_> = (0..half).map(|_| envs.choose()).collect();
@@ -133,18 +151,29 @@ impl Es {
         let mut steps = 0u64;
         let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
         for _ in 0..=envs.rockets[0].cfg.flight_steps() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let on_gpu = match &pop {
+                Some(p) => Some(p.act(&envs.rockets[..n].iter().flat_map(|r| r.observe()).collect::<Vec<f32>>())?),
+                None => None,
+            };
+            #[cfg(target_arch = "wasm32")]
+            let on_gpu: Option<Vec<f32>> = None;
             let rockets = &mut envs.rockets[..n];
             let chunk = n.div_ceil(threads);
             let jobs: Vec<Box<dyn FnOnce() -> Vec<f64> + Send>> = rockets
                 .chunks_mut(chunk)
                 .enumerate()
                 .map(|(c, rs)| {
-                    let (nudged, shapes) = (&nudged, &shapes);
+                    let (nudged, shapes, on_gpu) = (&nudged, &shapes, &on_gpu);
                     Box::new(move || {
                         rs.iter_mut()
                             .enumerate()
                             .map(|(k, r)| {
                                 let j = c * chunk + k;
+                                if let Some(a) = on_gpu {
+                                    let a = &a[j * ACT_DIM..(j + 1) * ACT_DIM];
+                                    return r.step([a[0] as f64, a[1] as f64, a[2] as f64]);
+                                }
                                 let w: Vec<&[f32]> = nudged
                                     .iter()
                                     .zip(shapes)
@@ -190,7 +219,7 @@ impl Es {
             best_return: r.iter().fold(f32::MIN, |m, &x| m.max(x)) as f64,
             brain_return: mean(&ret[2 * half..n]),
         };
-        (steps, episodes, stats)
+        Ok((steps, episodes, stats))
     }
 }
 
@@ -199,4 +228,46 @@ pub fn rockets(agent: &Agent) -> usize {
     let size: usize = agent.actor().iter().map(|p| p.data.len()).sum();
     let n = 256.min(64.max(150_000_000 / size));
     n - n % 2
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests {
+    use super::*;
+    use crate::sim::OBS_DIM;
+
+    /// The graphics card's rockets fly the same nudged copies act_one builds (any adapter, lavapipe included).
+    #[test]
+    fn gpu_population_matches_act_one() {
+        let Ok(gpu) = crate::gpu::Learner::new(true) else { return };
+        let mut rng = Rng::new(4);
+        let agent = Agent::new(OBS_DIM, ACT_DIM, &[48, 40], &mut rng);
+        let (half, clean) = (5, 3);
+        let n = 2 * half + clean;
+        let actor = agent.actor();
+        let eps: Vec<Vec<f32>> =
+            actor.iter().map(|p| (0..half * p.data.len()).map(|_| rng.normal() as f32).collect()).collect();
+        let obs: Vec<f32> = (0..n * OBS_DIM).map(|_| rng.normal() as f32).collect();
+        let got = gpu.population(actor, &eps, half, n, SIGMA as f32).unwrap().act(&obs).unwrap();
+        let shapes: Vec<Vec<usize>> = actor.iter().map(|p| p.shape.clone()).collect();
+        for j in 0..n {
+            let (k, s) = if j < 2 * half { (j % half, if j < half { 1.0 } else { -1.0 }) } else { (0, 0.0) };
+            let w: Vec<Vec<f32>> = actor
+                .iter()
+                .zip(&eps)
+                .map(|(p, e)| {
+                    let size = p.data.len();
+                    p.data.iter().zip(&e[k * size..(k + 1) * size]).map(|(pj, ej)| pj + SIGMA as f32 * s * ej).collect()
+                })
+                .collect();
+            let w: Vec<&[f32]> = w.iter().map(|v| v.as_slice()).collect();
+            let want = act_one(&w, &shapes, &obs[j * OBS_DIM..(j + 1) * OBS_DIM]);
+            for c in 0..ACT_DIM {
+                assert!(
+                    (got[j * ACT_DIM + c] - want[c]).abs() < 1e-5,
+                    "rocket {j}: {:?} vs {want:?}",
+                    &got[j * 3..j * 3 + 3]
+                );
+            }
+        }
+    }
 }

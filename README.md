@@ -8,19 +8,21 @@ There's also a **Creatures** tab: build a creature out of joints, bones and musc
 
 ## Download
 
-Everything is on the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest).
+Get it from the [download page](https://s1xinch.github.io/rocket-lander/), which offers the right file for your computer, or from the [Releases page](https://github.com/S1xinch/rocket-lander/releases/latest). Since 1.0 the app is written in Rust: one small download, much faster training, and it runs in a browser too.
 
 **Windows:** get `RocketLander-windows.zip`, unzip it anywhere and run `RocketLander.exe` inside the folder. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
-**Windows with an NVIDIA graphics card:** get `RocketLander-GPU-windows.zip` instead, unzip it anywhere and run `RocketLander-GPU.exe` inside the folder. It's a much bigger download (it carries NVIDIA's libraries) and trains on the graphics card. Settings shows whether it found your card; if it can't use it, it trains on the CPU.
+**Windows GPU edition:** if you already have it, it updates itself to the same app and keeps its `RocketLander-GPU.exe` name, so your shortcuts still work. For now it trains on the CPU; GPU training is being ported next. New installs should use the normal download.
 
 **Mac (M1 or newer):** get `RocketLander.dmg`, open it and drag Rocket Lander into Applications. It isn't signed with an Apple developer account, so the first time macOS will say it can't check the app. Close that, go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
 
+**Browser (including iPhone and iPad):** [play it here](https://s1xinch.github.io/rocket-lander/play/). Everything stays in that browser. Training uses one CPU core, so it's slower than the desktop app.
+
 ### Updates
 
-When the app opens it checks the latest release here. You can also check from **Settings > Check for updates now**. If there's a newer version you get an **Install and restart** button. It swaps the new version in place of the old one and reopens, so shortcuts keep working and you never reinstall.
+When the app opens it checks the latest release here. You can also check from **Settings > Check for updates**. If there's a newer version you get an **Install and restart** button. It swaps the new version in place of the old one and reopens, so shortcuts keep working and you never reinstall. Older versions (the Python app up to 0.11) update to 1.0 the same way, and keep your brain, creatures and settings.
 
-On Windows the update only downloads the files that changed. Each release lists every file in the app with a SHA-256 fingerprint, and the app compares that list with its own files. A typical update is the app's own code, a few MB, instead of the whole download (about 800 MB for the GPU edition, since NVIDIA's libraries rarely change). Every downloaded file is checked against its fingerprint, and nothing is swapped in until all of them have arrived. If anything's off, or the patch would be nearly as big as the whole app, it downloads the full zip instead. The Mac app still downloads the whole app each time.
+On Windows the update only downloads the files that changed. Each release lists every file in the app with a SHA-256 fingerprint, and the app compares that list with its own files. Every downloaded file is checked against its fingerprint, and nothing is swapped in until all of them have arrived. If anything's off, or the patch would be nearly as big as the whole app, it downloads the full zip instead. The Mac app downloads the whole app each time.
 
 If you have the older single-file `RocketLander.exe`, its next update moves it to the folder version: a `RocketLander` folder appears next to it, and the old exe is replaced by a `Rocket Lander` shortcut to the new one.
 
@@ -151,12 +153,14 @@ python train.py --method es     # learning method: ppo, es (evolution strategies
 
 ## Putting out a new version
 
-1. Bump `__version__` in `rocketlander/__init__.py` (say to `0.2.0`) in a pull request.
-2. Merge it. That's the go: GitHub Actions sees a version on `main` that has no release yet and builds `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip` and their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) on Windows, plus the old single-file `RocketLander.exe` so 0.5.x installs can still update, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS. Once every build has passed it publishes release `v0.2.0` on that commit, marked as the latest release, with notes listing the merged pull requests. Everyone's app picks it up next time it opens. Merges that don't change the version don't release anything.
+1. Bump `version` in `rust/app/Cargo.toml` (say to `1.1.0`) in a pull request.
+2. Merge it. That's the go: GitHub Actions sees a version on `main` that has no release yet and builds the release with `tools/package_rust.sh`: `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip`, their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) and the single-file `RocketLander.exe` on Windows, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS. Once every build has passed it publishes release `v1.1.0` on that commit, marked as the latest release, with notes listing the merged pull requests. Everyone's app picks it up next time it opens. Merges that don't change the version don't release anything. The same push publishes the website (download page and browser version) to GitHub Pages.
 
-Publishing a release by hand (**Releases > Draft a new release**, tag `v0.2.0`, target `main`) still works too; the build then checks the tag matches `__version__` and attaches the files. A version that already has a release is never released twice.
+Publishing a release by hand (**Releases > Draft a new release**, tag `v1.1.0`, target `main`) still works too; the build then checks the tag matches the version and attaches the files. A version that already has a release is never released twice.
 
 ## Where things are
+
+The app is the Rust code in `rust/` (see `rust/README.md`): `rust/rl-core` is the simulator and the trainers, `rust/app` the desktop app, `rust/web` the website. The Python app below was the app up to 0.11; it stays as the reference the Rust code is tested against (`tools/record_parity.py`).
 
 ```
 main.py                  starts the app

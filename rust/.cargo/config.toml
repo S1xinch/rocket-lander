@@ -1,0 +1,3 @@
+# The web page uses wasm SIMD (every current browser, Safari since iOS 16.4): the maths runs several times faster.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

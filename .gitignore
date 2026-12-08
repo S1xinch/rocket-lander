@@ -6,3 +6,7 @@ dist/
 models/ppo_full.zip
 .venv/
 graphify-out/
+
+# Rust port
+rust/**/target/
+rust/fixtures/

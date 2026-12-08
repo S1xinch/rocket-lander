@@ -27,6 +27,8 @@ jobs:
         run: |
           pip install numpy
           python tools/record_parity.py
+      - name: A software GPU (lavapipe) so the GPU learner's tests run
+        run: sudo apt-get update -q && sudo apt-get install -yq mesa-vulkan-drivers
       - run: cargo fmt --all --check
       - run: cargo clippy --release --all-targets -- -D warnings
       - name: Unit and parity tests

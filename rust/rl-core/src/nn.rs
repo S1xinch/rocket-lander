@@ -51,10 +51,15 @@ fn gemm(a: &Tensor, ta: bool, b: &Tensor, tb: bool) -> Tensor {
     let (m, k) = if ta { (ac, ar) } else { (ar, ac) };
     let (k2, n) = if tb { (bc, br) } else { (br, bc) };
     assert_eq!(k, k2, "matmul {:?} x {:?}", a.shape, b.shape);
-    let mut c = Tensor::zeros(&[m, n]);
+    if k == 0 {
+        return Tensor::zeros(&[m, n]);
+    }
+    // matrixmultiply never reads C when beta is 0, so skip zeroing it first
+    let mut data = Vec::with_capacity(m * n);
     let (rsa, csa) = if ta { (1, ac as isize) } else { (ac as isize, 1) };
     let (rsb, csb) = if tb { (1, bc as isize) } else { (bc as isize, 1) };
-    // SAFETY: strides and sizes describe the buffers exactly; c doesn't alias a or b
+    // SAFETY: strides and sizes describe the buffers exactly; data doesn't alias a or b, and with beta = 0 and
+    // k > 0 sgemm writes all m * n values before set_len exposes them
     unsafe {
         matrixmultiply::sgemm(
             m,
@@ -68,12 +73,13 @@ fn gemm(a: &Tensor, ta: bool, b: &Tensor, tb: bool) -> Tensor {
             rsb,
             csb,
             0.0,
-            c.data.as_mut_ptr(),
+            data.as_mut_ptr(),
             n as isize,
             1,
         );
+        data.set_len(m * n);
     }
-    c
+    Tensor { shape: vec![m, n], data }
 }
 
 /// tanh in a form the compiler can vectorise (std's calls libm one value at a time, which made forward passes
@@ -92,7 +98,11 @@ pub(crate) fn tanh(x: f32) -> f32 {
 /// e^x for x in [0, 40] (Cephes expf: 2^n times a polynomial for the remainder), vectorisable.
 #[inline]
 fn exp(x: f32) -> f32 {
-    let n = (x * std::f32::consts::LOG2_E).round();
+    // round to nearest by adding and taking away 1.5 * 2^23 (exact for |v| < 2^22): f32::round is a library call
+    // on base x86-64 (no SSE4.1), which stopped the tanh loops from vectorising. Halves go to even, not away
+    // from zero; either way r stays within [-0.5, 0.5] ln 2, where the polynomial holds.
+    const MAGIC: f32 = 12_582_912.0;
+    let n = (x * std::f32::consts::LOG2_E + MAGIC) - MAGIC;
     let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4; // ln 2 split in two for precision
     let p = ((((1.987_569_1e-4 * r + 1.398_199_9e-3) * r + 8.333_452e-3) * r + 4.166_579_6e-2) * r + 1.666_666_5e-1)
         * r

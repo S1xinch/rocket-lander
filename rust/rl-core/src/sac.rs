@@ -258,19 +258,20 @@ impl Sac {
             *v = (*v + std[i % ACT_DIM] * noise_next.data[i]).clamp(-1.0, 1.0);
         }
         let xn = cat_cols(&nxt, &a_n);
-        let (q1n, q2n) = (forward(&self.q_slow[0], &xn).0, forward(&self.q_slow[1], &xn).0);
+        let (q1n, q2n) = both(|| forward(&self.q_slow[0], &xn).0, || forward(&self.q_slow[1], &xn).0);
         let ae = (alpha * entropy) as f32;
         let target: Vec<f32> =
             (0..b).map(|r| rew[r] + GAMMA as f32 * (1.0 - done[r]) * (q1n.data[r].min(q2n.data[r]) + ae)).collect();
         let x = cat_cols(&obs, &act);
-        let mut grads = vec![];
-        let mut q_loss = 0.0;
-        for net in &self.q {
+        let critic = |net: &[Tensor]| {
             let (q, acts) = forward(net, &x);
             let err: Vec<f32> = q.data.iter().zip(&target).map(|(q, t)| q - t).collect();
-            q_loss += err.iter().map(|e| (e * e) as f64).sum::<f64>() / b as f64;
-            grads.extend(backward(net, &acts, &Tensor::new(&[b, 1], err.iter().map(|e| e / bf).collect())));
-        }
+            let loss = err.iter().map(|e| (e * e) as f64).sum::<f64>() / b as f64;
+            (loss, backward(net, &acts, &Tensor::new(&[b, 1], err.iter().map(|e| e / bf).collect())))
+        };
+        let ((l1, mut grads), (l2, g2)) = both(|| critic(&self.q[0]), || critic(&self.q[1]));
+        let q_loss = 0.0 + l1 + l2;
+        grads.extend(g2);
         let mut qs: Vec<Tensor> = self.q.iter().flatten().cloned().collect();
         self.opt_q.step(&mut qs, &grads);
         let n_q = qs.len() / 2;
@@ -287,13 +288,16 @@ impl Sac {
         let a =
             Tensor::new(&mu.shape, (0..mu.data.len()).map(|i| mu.data[i] + std[i % ACT_DIM] * noise.data[i]).collect());
         let x = cat_cols(&obs, &a.map(|v| v.clamp(-1.0, 1.0)));
-        let ((q1, acts1), (q2, acts2)) = (forward(&self.q[0], &x), forward(&self.q[1], &x));
+        let ((q1, acts1), (q2, acts2)) = both(|| forward(&self.q[0], &x), || forward(&self.q[1], &x));
         let first: Vec<f32> = q1.data.iter().zip(&q2.data).map(|(a, b)| (a <= b) as i32 as f32).collect();
         let one = 1.0 / bf;
-        let g1 = backward_input(&self.q[0], &acts1, &Tensor::new(&[b, 1], first.iter().map(|f| one * f).collect())).1;
-        let g2 =
-            backward_input(&self.q[1], &acts2, &Tensor::new(&[b, 1], first.iter().map(|f| one * (1.0 - f)).collect()))
-                .1;
+        let (g1, g2) = both(
+            || backward_input(&self.q[0], &acts1, &Tensor::new(&[b, 1], first.iter().map(|f| one * f).collect())).1,
+            || {
+                let g = first.iter().map(|f| one * (1.0 - f)).collect();
+                backward_input(&self.q[1], &acts2, &Tensor::new(&[b, 1], g)).1
+            },
+        );
         let w = OBS_DIM + ACT_DIM;
         let mut d_a = Tensor::zeros(&mu.shape);
         let mut d_mu = Tensor::zeros(&mu.shape);
@@ -372,6 +376,19 @@ impl Sac {
         }
         (steps, episodes, stats)
     }
+}
+
+/// Run two jobs at once when there is a second core (the twin critics); one after the other otherwise (the web).
+fn both<A: Send, B: Send>(f: impl FnOnce() -> A + Send, g: impl FnOnce() -> B + Send) -> (A, B) {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get())) < 2 {
+        return (f(), g());
+    }
+    std::thread::scope(|s| {
+        let h = s.spawn(f);
+        let b = g();
+        (h.join().unwrap(), b)
+    })
 }
 
 /// np.sign: -1, 0 or 1.

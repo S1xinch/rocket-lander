@@ -94,3 +94,21 @@ fn clone_adam(a: &Agent) -> rl_core::nn::Adam {
     let o = &a.opt;
     rl_core::nn::Adam { lr: o.lr, b1: o.b1, b2: o.b2, eps: o.eps, m: o.m.clone(), v: o.v.clone(), t: o.t }
 }
+
+/// Seconds for one update of a big brain, CPU and GPU (cargo test --release --test gpu bench -- --ignored --nocapture).
+#[test]
+#[ignore]
+fn bench() {
+    let Some(gpu) = learner() else { return };
+    let mut rng = Rng::new(1);
+    let mut a = Agent::new(OBS_DIM, ACT_DIM, &[256, 256], &mut rng);
+    a.caps_scale = 1.0;
+    let b = batch(2048, &mut rng);
+    let mut g = Agent { hidden: a.hidden.clone(), params: a.params.clone(), opt: clone_adam(&a), caps_scale: 1.0 };
+    let t = std::time::Instant::now();
+    gpu.update(&mut g, &b, 1, 1024, &mut Rng::new(2)).unwrap();
+    eprintln!("gpu 1 epoch {:.3}s on {}", t.elapsed().as_secs_f64(), gpu.name);
+    let t = std::time::Instant::now();
+    a.update(&b, 1, 1024, None, &mut Rng::new(2));
+    eprintln!("cpu 1 epoch {:.3}s", t.elapsed().as_secs_f64());
+}

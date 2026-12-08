@@ -245,18 +245,25 @@ class Agent:
             self.opt.v[i][...] = xp.asarray(d[f"v{i}"])
         self.opt.t = int(d["adam_t"])
 
-    def export_policy(self, path, meta=None):
-        """Save just the actor in the format NumpyPolicy reads."""
+    def export_policy(self, path, meta=None, critic=False):
+        """Save the actor in the format NumpyPolicy reads; with critic, the critic too (c_w0, c_b0, ...) for the
+        Brain tab's confidence meter."""
         arrays = {}
         for i in range(len(self.actor.params) // 2):
             arrays[f"w{i}"] = to_host(self.actor.params[2 * i]).astype(np.float32)
             arrays[f"b{i}"] = to_host(self.actor.params[2 * i + 1]).astype(np.float32)
         arrays["n_layers"] = np.array(len(self.actor.params) // 2)
+        if critic:
+            for i, p in enumerate(self.critic_weights()):
+                arrays[f"c_{'wb'[i % 2]}{i // 2}"] = p
         arrays["meta"] = np.array(json.dumps(meta or {}))
         save_npz(path, arrays)
 
     def actor_weights(self):
         return [to_host(p).astype(np.float32) for p in self.actor.params]
+
+    def critic_weights(self):
+        return [to_host(p).astype(np.float32) for p in self.critic.params]
 
 
 def gae(rewards, values, dones, last_values, gamma=GAMMA, lam=0.95):

@@ -64,3 +64,14 @@ def test_growing_the_brain_keeps_what_it_does(tmp_path):
     assert tr2.agent.hidden == (192, 192, 192)
     assert trainer.resize_brain(str(tmp_path), (64,)) == "reset"
     assert trainer.brain_shape(str(tmp_path)) == (64,) and not (tmp_path / "policy.npz").exists()
+
+
+def test_saved_critic_gives_the_same_confidence(tmp_path):
+    from rocketlander.policy import NumpyPolicy
+    agent = Agent(6, 2, hidden=(8, 8), seed=1)
+    agent.critic.params[-2] += 0.5                      # a critic that says something
+    obs = np.random.default_rng(0).normal(size=6).astype(np.float32)
+    agent.export_policy(str(tmp_path / "a.npz"), critic=True)
+    assert abs(NumpyPolicy(str(tmp_path / "a.npz")).value(obs) - float(agent.value(obs[None])[0])) < 1e-5
+    agent.export_policy(str(tmp_path / "b.npz"))
+    assert NumpyPolicy(str(tmp_path / "b.npz")).value(obs) is None

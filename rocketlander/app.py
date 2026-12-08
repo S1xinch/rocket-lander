@@ -237,7 +237,7 @@ class App:
         if self.policy is None:
             self.policy = pol
         else:                       # update in place so rockets already flying switch brains too
-            self.policy.weights, self.policy.meta = pol.weights, pol.meta
+            self.policy.weights, self.policy.meta, self.policy.critic = pol.weights, pol.meta, pol.critic
         self.ckpts = sorted(glob.glob(os.path.join(self.brain, "checkpoints", "*.npz")))
 
     def brain_meta(self):
@@ -315,6 +315,7 @@ class App:
         if latest:
             w = latest["weights"]
             self.policy.weights = [(w[2 * i], w[2 * i + 1]) for i in range(len(w) // 2)]
+            self.policy.critic = latest.get("critic")
             self.policy.meta = latest["meta"]
             self.train_sps = latest["sps"]
         if self.train_proc is not None and not self.train_proc.is_alive() and self.train_status.startswith(("Training", "Starting")):
@@ -1186,7 +1187,8 @@ class App:
                      "Dots light up live as one rocket flies: orange positive, blue negative. With Live signal on, "
                      "lines are the connections carrying the most right now; off, the strongest weights. "
                      "Hover a dot or line to see what it is. Scroll to zoom in for every neuron and more lines. "
-                     "Click a dot to trace its strongest chain from inputs to outputs.",
+                     "Click a dot to trace its strongest chain from inputs to outputs. Confidence (top right) is "
+                     "the critic's live guess of how the flight will go.",
                      "",
                      "The graph below shows one output against one input, with a polynomial that matches it. "
                      "Click an input or output dot to change it."]
@@ -1363,8 +1365,9 @@ class App:
         elif name == "brain":
             area = pygame.Rect(0, TOP_H + 1, WIN_W - PANEL_W, WIN_H - TOP_H - 1)
             live = next((f for f in self.flyers if not f.rocket.done), self.flyers[0])
-            self.brain_view.draw(self.screen, area, self.policy.weights, live.rocket.observe(), mouse,
-                                 (self.f_small, self.f_med))
+            obs = live.rocket.observe()
+            self.brain_view.draw(self.screen, area, self.policy.weights, obs, mouse, (self.f_small, self.f_med),
+                                 value=self.policy.value(obs))
         else:
             self.draw_world()
             self.draw_flyers()

@@ -2,6 +2,8 @@
 one output against one input with a polynomial that matches it."""
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 import pygame
 
@@ -84,6 +86,7 @@ class BrainView:
         self.drag = None                  # mouse position where a drag started, while it is held
         self.rect = self.live_btn = pygame.Rect(0, 0, 0, 0)
         self.edge_hover = None
+        self.values = deque(maxlen=300)   # the critic's recent guesses, for the confidence meter
         self.focus = None                 # (layer, index) of the dot whose chain is traced, or None
 
     def layer_names(self, n_layers):
@@ -204,7 +207,7 @@ class BrainView:
         elif self.hover and self.hover[0] == self.n_layers:
             self.pick[1] = self.hover[1]
 
-    def draw(self, scr, full, layers, obs, mouse, fonts):
+    def draw(self, scr, full, layers, obs, mouse, fonts, value=None):
         f_small, f_med = fonts
         pygame.draw.rect(scr, T.panel, full)
         rect = self.rect = pygame.Rect(full.x, full.y, full.w, full.h - GRAPH_H)
@@ -279,10 +282,18 @@ class BrainView:
             t = f_small.render(names[li].split(" (")[0], True, T.muted)
             scr.blit(t, t.get_rect(midbottom=(pts[0][0], rect.top + 18)))
         self.draw_controls(scr, rect, f_small)
+        meter = self.draw_meter(scr, rect, value, f_small)
+        if meter and meter.collidepoint(mouse):
+            self.hover = self.edge_hover = None
         scr.set_clip(None)
         self.draw_graph(scr, pygame.Rect(full.x + 16, rect.bottom, full.w - 32, GRAPH_H - 12), layers, obs, names,
                         fonts)
-        if self.hover:
+        if meter and meter.collidepoint(mouse):
+            self.tooltip(scr, full, mouse, ["Confidence", "The critic's guess of the reward still to come",
+                                            "on this flight. It's the brain's teacher during",
+                                            "training. It drops just before a crash and",
+                                            "climbs when a landing is lined up."], f_small)
+        elif self.hover:
             li, k_ = self.hover
             x, y = pos[li][k_]
             pygame.draw.circle(scr, T.ink, (int(x), int(y)), 9, 2)
@@ -302,6 +313,27 @@ class BrainView:
         zoom = f"Zoom {self.zoom:.1f}x. " if self.zoom > 1 else ""
         hint = font.render(f"{zoom}Scroll: zoom. Drag: move. 0: reset. Click a dot: trace its chain.", True, T.muted)
         scr.blit(hint, hint.get_rect(midleft=(self.live_btn.right + 12, self.live_btn.centery)))
+
+    def draw_meter(self, scr, rect, value, font):
+        """Confidence: the critic's live guess and its last few seconds, top right of the diagram. Returns its box."""
+        if value is None:
+            self.values.clear()
+            return None
+        self.values.append(value)
+        box = pygame.Rect(rect.right - 182, rect.top + 26, 170, 84)
+        pygame.draw.rect(scr, T.card, box, border_radius=4)
+        pygame.draw.rect(scr, T.line, box, 1, border_radius=4)
+        scr.blit(font.render("Confidence", True, T.muted), (box.x + 10, box.y + 6))
+        t = font.render(f"{value:+.1f}", True, T.ink)
+        scr.blit(t, t.get_rect(topright=(box.right - 10, box.y + 6)))
+        lo, hi = min(self.values), max(self.values)
+        mid, span = (lo + hi) / 2, max(hi - lo, 1.0)        # never stretch tiny wobbles to full height
+        plot = pygame.Rect(box.x + 10, box.y + 30, box.w - 20, box.h - 40)
+        pts = [(plot.x + plot.w * i / (self.values.maxlen - 1), plot.centery - (v - mid) / span * plot.h)
+               for i, v in enumerate(self.values)]
+        if len(pts) > 1:
+            pygame.draw.lines(scr, T.accent, False, pts, 2)
+        return box
 
     def describe_edge(self, layers, acts, names, li, i, j):
         w = float(layers[li][0][i, j])
@@ -336,8 +368,10 @@ class BrainView:
         out, inp = self.name_of(names, len(names) - 1, m), self.name_of(names, 0, k)
         scr.blit(f_med.render(f"{out} vs {inp}", True, T.ink), (box.x + 10, box.y + 6))
         gap = float(np.abs(fit - ys).max())
-        info = f"≈ {formula(coef)}   (x = {inp}, now {now:+.2f}; biggest gap {gap:.3f})"
-        scr.blit(f_small.render(info, True, T.pos), (box.x + 10, box.y + 30))
+        info = f_small.render(f"≈ {formula(coef)}   (x = {inp}, now {now:+.2f}; biggest gap {gap:.3f})", True, T.pos)
+        if info.get_width() > box.w - 20:          # long formulas: drop the note rather than run off the box
+            info = f_small.render(f"≈ {formula(coef)}", True, T.pos)
+        scr.blit(info, (box.x + 10, box.y + 30))
         for x, a in ((lo, "midleft"), (hi, "midright")):
             t = f_small.render(f"{x:+.2f}", True, T.muted)
             scr.blit(t, t.get_rect(**{a: (to_px(x, 0)[0], plot.bottom + 12)}))

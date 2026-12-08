@@ -259,7 +259,7 @@ class Trainer:
         save_npz(os.path.join(self.brain, "state.npz"), self.agent.state())
         save_json(os.path.join(self.brain, "progress.json"), self.progress)
         save_shape(self.brain, self.agent.hidden)
-        self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta())
+        self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta(), critic=self.method == "ppo")
 
     def meta(self):
         p = self.progress
@@ -596,7 +596,8 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", o
                 break
             tr.iterate()
             out_q.put({"type": "update", "meta": tr.meta(), "sps": tr.sps, "mlx": bool(tr.learner),
-                       "weights": tr.agent.actor_weights(), "log": msgs[:]})
+                       "weights": tr.agent.actor_weights(), "log": msgs[:],
+                       "critic": tr.agent.critic_weights() if tr.method == "ppo" else None})
             msgs.clear()
     except Exception as e:      # tell the app why, not just that it stopped; the traceback still goes to error.log
         error = f"Stopped by an error: {type(e).__name__}: {e}. Details are in the error log (Settings)."

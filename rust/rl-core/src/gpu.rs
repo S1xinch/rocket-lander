@@ -405,8 +405,9 @@ impl Learner {
             if caps {
                 put(noise, &nz);
             }
-            let mut r = Rec { ops: vec![], uni: vec![] };
             for (k, chunk) in perm.chunks(mb).enumerate() {
+                // one submit per minibatch, not per epoch: the GPU switches to drawing the window between them
+                let mut r = Rec { ops: vec![], uni: vec![] };
                 let (rows, off) = (chunk.len(), k * mb);
                 let ix = idx + off;
                 r.gather(rows, d, obs, ix, a_acts[0], None);
@@ -465,8 +466,8 @@ impl Learner {
                 let mut u = u.to_vec();
                 u.extend(consts);
                 r.push(Pipe::Adam, &u, [opt.lr as f32, bc1, bc2, 0.0], groups_1d(total));
+                self.submit(arena, &r)?;
             }
-            self.submit(arena, &r)?;
             let sums = self.read(arena, stats_at, n_mb * STATS)?;
             let mut kl = 0.0;
             for (k, s) in sums.chunks(STATS).enumerate() {

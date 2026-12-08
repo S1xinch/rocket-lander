@@ -2068,7 +2068,9 @@ dependencies = [
  "matrixmultiply",
  "rand",
  "rand_pcg",
+ "serde",
  "serde_json",
+ "web-time",
  "zip",
 ]
 
@@ -2079,8 +2081,15 @@ dependencies = [
  "crc32fast",
  "eframe",
  "flate2",
+ "js-sys",
+ "log",
  "rl-core",
+ "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]

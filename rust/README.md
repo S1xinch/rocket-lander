@@ -81,3 +81,17 @@ as Python's, so creatures carry on in either version. A generation of 200 creatu
 The app gains the Creatures tab (Build, Evolve on a background thread, Gallery, and each creature's brain) and the
 Brain tab (live network view with zoom, live signal, chain tracing, the confidence meter, the input/output graph
 with its polynomial, and the brain builder that grows or shrinks the rocket's brain).
+
+## Milestone 6: the web version
+
+The same app runs as a web page (WebGPU, with WebGL where WebGPU is missing). `./web/build.sh` builds it into
+`web/dist` (needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` at the version in `Cargo.lock`); serve
+that folder with any static server. CI builds it on every run and publishes it to GitHub Pages from main.
+
+- Files: everything goes through `rl-core/src/files.rs`. In the browser files live in memory and are copied to
+  IndexedDB after each frame, so brains, creatures and settings stay in that browser.
+- Training and evolving run in a Web Worker (`web/worker.js` runs a second copy of the wasm), so the page stays
+  smooth. Pages have one thread each, so training uses one CPU core: about 8,000 steps/s in headless Chromium in
+  the cloud, against 25,000 for one native thread.
+- Screens smaller than 1000 x 820 (phones) show the whole app scaled down; landscape works best.
+- `index.html#selftest=N` opens selftest tab N, for browser tests.

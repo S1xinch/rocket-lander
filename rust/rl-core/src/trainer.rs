@@ -29,6 +29,8 @@ pub const SLIP: f64 = 0.1;
 pub const GIVE_UP: u32 = 3; // after this many put-backs in a row the last good score was likely a fluke
 pub const FOCUS_SHARE: f64 = 0.8;
 pub const WEAK_FLOOR: f64 = 0.05;
+const FLY: usize = 0; // the parts of a round that can run on the graphics card
+const LEARN: usize = 1;
 
 /// Settings that change the flights themselves (trainer.apply_options), from the same JSON dict.
 #[derive(Clone, Debug, Default)]
@@ -256,13 +258,25 @@ impl EnvSet {
 
     /// Fly every rocket n_steps with the brain's noisy controls; returns the steps and the flights that ended.
     pub fn rollout(&mut self, agent: &Agent, n_steps: usize) -> (Batch, Vec<(usize, Outcome)>) {
+        self.rollout_with(agent, n_steps, &mut |o| (forward(agent.actor(), o).0, agent.value(o)))
+    }
+
+    /// rollout with the mean controls and values from `policy` (called n_steps + 1 times: once a step, then for
+    /// the value where the round stops).
+    pub fn rollout_with(
+        &mut self,
+        agent: &Agent,
+        n_steps: usize,
+        policy: &mut dyn FnMut(&Tensor) -> (Tensor, Vec<f32>),
+    ) -> (Batch, Vec<(usize, Outcome)>) {
         let e = self.rockets.len();
         let (mut obs_b, mut next_b, mut act_b) = (Vec::new(), Vec::new(), Vec::new());
         let (mut logp_b, mut val_b, mut rew_b, mut done_b) = (vec![], vec![], vec![], vec![]);
         let mut episodes = vec![];
         let mut obs = self.observe();
         for _ in 0..n_steps {
-            let (a, logp, v) = agent.act(&obs, &mut self.rng);
+            let (mu, v) = policy(&obs);
+            let (a, logp) = agent.sample(&mu, &mut self.rng);
             let mut rew = vec![0.0f64; e];
             let mut ended = vec![];
             for (i, r) in self.rockets.iter_mut().enumerate() {
@@ -302,7 +316,7 @@ impl EnvSet {
             next_b.push(new_obs.clone()); // for the smoothness penalty; ignored where a flight ended
             obs = new_obs;
         }
-        let last_v = agent.value(&obs);
+        let last_v = policy(&obs).1;
         let (adv, ret) = gae(&rew_b, &val_b, &done_b, &last_v);
         let cat =
             |ts: Vec<Tensor>, w: usize| Tensor::new(&[n_steps * e, w], ts.into_iter().flat_map(|t| t.data).collect());
@@ -317,6 +331,78 @@ impl EnvSet {
         };
         (batch, episodes)
     }
+}
+
+/// One round of flights with every worker's rockets going through the graphics card together each step: the
+/// workers step their rockets on their own threads, then wait while this thread runs the batch. If the card
+/// fails mid-round the rest of the round uses the processor, and the error comes back with the flights.
+#[cfg(not(target_arch = "wasm32"))]
+fn fly_on_gpu(
+    workers: &mut [EnvSet],
+    agent: &Agent,
+    gpu: &crate::gpu::Learner,
+) -> (Batch, Vec<(usize, Outcome)>, Option<String>) {
+    use std::sync::{Barrier, Mutex};
+    let sizes: Vec<usize> = workers.iter().map(|w| w.rockets.len()).collect();
+    let rows: usize = sizes.iter().sum();
+    let mut err = None;
+    let policy = match gpu.policy(agent.actor(), agent.critic(), rows) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            err = Some(e);
+            None
+        }
+    };
+    let slots: Vec<Mutex<(Tensor, Vec<f32>)>> =
+        sizes.iter().map(|_| Mutex::new((Tensor::zeros(&[0]), vec![]))).collect();
+    let (posted, answered) = (Barrier::new(sizes.len() + 1), Barrier::new(sizes.len() + 1));
+    let parts: Vec<(Batch, Vec<(usize, Outcome)>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = workers
+            .iter_mut()
+            .zip(&slots)
+            .map(|(w, slot)| {
+                let (posted, answered) = (&posted, &answered);
+                s.spawn(move || {
+                    w.rollout_with(agent, ROLLOUT_STEPS, &mut |obs| {
+                        slot.lock().unwrap().0 = obs.clone();
+                        posted.wait();
+                        answered.wait();
+                        std::mem::replace(&mut *slot.lock().unwrap(), (Tensor::zeros(&[0]), vec![]))
+                    })
+                })
+            })
+            .collect();
+        for _ in 0..=ROLLOUT_STEPS {
+            posted.wait();
+            let obs: Vec<f32> = slots.iter().flat_map(|s| s.lock().unwrap().0.data.clone()).collect();
+            let obs = Tensor::new(&[rows, OBS_DIM], obs);
+            let out = policy.as_ref().filter(|_| err.is_none()).map(|p| p.forward(&obs.data));
+            let (mu, v) = match out {
+                Some(Ok(r)) => r,
+                other => {
+                    if let Some(Err(e)) = other {
+                        err = Some(e);
+                    }
+                    (forward(agent.actor(), &obs).0.data, agent.value(&obs))
+                }
+            };
+            let mut at = 0;
+            for (slot, &n) in slots.iter().zip(&sizes) {
+                let m = Tensor::new(&[n, ACT_DIM], mu[at * ACT_DIM..(at + n) * ACT_DIM].to_vec());
+                *slot.lock().unwrap() = (m, v[at..at + n].to_vec());
+                at += n;
+            }
+            answered.wait();
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut eps = vec![];
+    let mut batches = vec![];
+    for (b, e) in parts {
+        batches.push(b);
+        eps.extend(e);
+    }
+    (concat(batches), eps, err)
 }
 
 /// 1234567 -> "1,234,567", like Python's f"{n:,}".
@@ -373,9 +459,11 @@ pub struct Trainer {
     #[cfg(not(target_arch = "wasm32"))]
     gpu: Option<crate::gpu::Learner>,
     #[cfg(not(target_arch = "wasm32"))]
-    compare: bool, // Auto: time one CPU round against one GPU round
+    on_gpu: [bool; 2], // [flying, learning] on the graphics card (Evolution only flies)
     #[cfg(not(target_arch = "wasm32"))]
-    cpu_learn: Option<f64>, // seconds that CPU round took
+    comparing: [bool; 2], // Auto is still timing that part: one round on the processor, then one on the card
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_time: [f64; 2], // the processor's seconds for each part while comparing
 }
 
 impl Trainer {
@@ -425,9 +513,11 @@ impl Trainer {
             #[cfg(not(target_arch = "wasm32"))]
             gpu: None,
             #[cfg(not(target_arch = "wasm32"))]
-            compare: false,
+            on_gpu: [false; 2],
             #[cfg(not(target_arch = "wasm32"))]
-            cpu_learn: None,
+            comparing: [false; 2],
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_time: [0.0; 2],
         };
         t.load()?;
         match t.opts.method {
@@ -562,6 +652,27 @@ impl Trainer {
         self.lock = None;
     }
 
+    /// One round of flights, on the graphics card when flying is set to run there.
+    fn fly(&mut self) -> (Batch, Vec<(usize, Outcome)>) {
+        let t = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| self.on_gpu[FLY]) {
+            let (level, rates) = (self.level(), self.rate_map());
+            for w in self.workers.iter_mut() {
+                (w.max_level, w.rates) = (level, rates.clone());
+            }
+            let (batch, eps, err) = fly_on_gpu(&mut self.workers, &self.agent, gpu);
+            match err {
+                Some(e) => self.gpu_failed(&e),
+                None => self.timed(FLY, true, t.elapsed().as_secs_f64()),
+            }
+            return (batch, eps);
+        }
+        let out = self.collect();
+        self.timed(FLY, false, t.elapsed().as_secs_f64());
+        out
+    }
+
     fn collect(&mut self) -> (Batch, Vec<(usize, Outcome)>) {
         let (level, rates) = (self.level(), self.rate_map());
         let agent = &self.agent;
@@ -592,7 +703,7 @@ impl Trainer {
         let t0 = Instant::now();
         let (n, episodes) = match self.opts.method {
             Method::Ppo => {
-                let (batch, episodes) = self.collect();
+                let (batch, episodes) = self.fly();
                 self.learn_ppo(&batch);
                 (batch.obs.rows() as u64, episodes)
             }
@@ -602,13 +713,13 @@ impl Trainer {
                 (envs.max_level, envs.rates) = (level, rates);
                 if let Some(es) = &mut self.es {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let gpu = self.gpu.as_ref().filter(|_| !(self.compare && self.cpu_learn.is_none()));
+                    let gpu = self.gpu.as_ref().filter(|_| self.on_gpu[FLY]);
                     #[cfg(target_arch = "wasm32")]
                     let gpu: Option<&es::Gpu> = None;
                     let (on_gpu, t) = (gpu.is_some(), Instant::now());
                     match es.train(&mut self.agent, envs, gpu) {
                         Ok((n, eps, _)) => {
-                            self.timed(on_gpu, t.elapsed().as_secs_f64());
+                            self.timed(FLY, on_gpu, t.elapsed().as_secs_f64());
                             (n, eps)
                         }
                         Err(e) => {
@@ -680,11 +791,11 @@ impl Trainer {
             0.0
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(gpu) = self.gpu.as_ref().filter(|_| !(self.compare && self.cpu_learn.is_none())) {
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| self.on_gpu[LEARN]) {
             let t = Instant::now();
             match gpu.update(&mut self.agent, batch, 6, 1024, &mut self.rng) {
                 Ok(s) => {
-                    self.timed(true, t.elapsed().as_secs_f64());
+                    self.timed(LEARN, true, t.elapsed().as_secs_f64());
                     return s;
                 }
                 Err(e) => self.gpu_failed(&e),
@@ -692,44 +803,49 @@ impl Trainer {
         }
         let t = Instant::now();
         let s = self.agent.update(batch, 6, 1024, None, &mut self.rng);
-        self.timed(false, t.elapsed().as_secs_f64());
+        self.timed(LEARN, false, t.elapsed().as_secs_f64());
         s
     }
 
-    /// Auto: the first round runs on the processor, the second on the graphics card; keep the faster.
-    fn timed(&mut self, on_gpu: bool, secs: f64) {
+    /// Auto, for each part (flying, learning): the first round runs on the processor, the second on the graphics
+    /// card, and the part stays wherever it was faster.
+    fn timed(&mut self, part: usize, on_gpu: bool, secs: f64) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.compare {
-            let Some(cpu) = self.cpu_learn else {
-                self.cpu_learn = Some(secs);
-                return;
-            };
+        if self.comparing[part] {
             if !on_gpu {
+                (self.cpu_time[part], self.on_gpu[part]) = (secs, true);
                 return;
             }
-            self.compare = false;
+            self.comparing[part] = false;
             let name = self.gpu.as_ref().map_or(String::new(), |g| g.name.clone());
-            let (cpu_ms, gpu_ms, what) = (cpu * 1000.0, secs * 1000.0, self.opts.method.name());
-            if secs < cpu {
+            let what = match (part, self.opts.method) {
+                (FLY, Method::Es) => "Evolution",
+                (FLY, _) => "Flying",
+                _ => "Learning",
+            };
+            let (cpu_ms, gpu_ms) = (self.cpu_time[part] * 1000.0, secs * 1000.0);
+            if secs < self.cpu_time[part] {
                 (self.log)(format!(
                     "{what} runs on the graphics card: {gpu_ms:.0} ms a round vs {cpu_ms:.0} ms on the processor ({name})."
                 ));
             } else {
                 (self.log)(format!(
-                    "The processor is faster for {what} here ({cpu_ms:.0} ms a round vs {gpu_ms:.0} ms on {name}), so \
-                    training stays on it."
+                    "{what} stays on the processor: {cpu_ms:.0} ms a round vs {gpu_ms:.0} ms on the graphics card ({name})."
                 ));
-                self.gpu = None;
+                self.on_gpu[part] = false;
+                if !self.on_gpu.iter().any(|&g| g) && !self.comparing.iter().any(|&c| c) {
+                    self.gpu = None;
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (on_gpu, secs);
+        let _ = (part, on_gpu, secs);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn gpu_failed(&mut self, e: &str) {
         (self.log)(format!("The graphics card stopped working for training ({e}), so it carries on on the processor."));
-        self.gpu = None;
+        (self.gpu, self.on_gpu, self.comparing) = (None, [false; 2], [false; 2]);
     }
 
     /// Settings' Training device: open the graphics card (PPO's learning step, Evolution's flying) unless the CPU
@@ -742,7 +858,14 @@ impl Trainer {
                     if self.opts.device == Device::Gpu {
                         (self.log)(format!("Training uses the graphics card ({}).", g.name));
                     }
-                    self.compare = self.opts.device == Device::Auto;
+                    let auto = self.opts.device == Device::Auto;
+                    // Evolution has no learning step to move; only PPO times both parts
+                    let parts = if self.opts.method == Method::Es { [true, false] } else { [true, true] };
+                    if auto {
+                        self.comparing = parts;
+                    } else {
+                        self.on_gpu = parts;
+                    }
                     self.gpu = Some(g);
                 }
                 Err(e) if self.opts.device == Device::Gpu => (self.log)(format!(
@@ -862,4 +985,56 @@ pub fn resize_brain(dir: &Path, hidden: &[usize], seed: u64) -> std::io::Result<
     // re-export policy.npz so Watch and the Brain tab use the new shape
     Trainer::new(dir, Some(1), None, Options::default(), Box::new(|_| {}))?.save()?;
     Ok("grown")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests {
+    use super::*;
+
+    fn workers(seed: u64) -> Vec<EnvSet> {
+        (0..3).map(|i| EnvSet::new(4, seed + i, &Options::default())).collect()
+    }
+
+    /// Flying through the graphics card gives the flights the CPU threads give (any adapter, lavapipe included).
+    #[test]
+    fn flying_on_the_gpu_matches_the_cpu() {
+        let Ok(gpu) = crate::gpu::Learner::new(true) else { return };
+        let agent = Agent::new(OBS_DIM, ACT_DIM, &[64, 64], &mut Rng::new(2));
+        let (mut a, mut b) = (workers(7), workers(7));
+        let cpu = concat(a.iter_mut().map(|w| w.rollout(&agent, ROLLOUT_STEPS).0).collect());
+        let (on_gpu, _, err) = fly_on_gpu(&mut b, &agent, &gpu);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(cpu.obs.rows(), on_gpu.obs.rows());
+        // same rockets, same random numbers: the first step of every worker matches to float rounding
+        // (later steps can drift apart as tiny differences in the controls grow)
+        let close = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 1e-4);
+        let step0 = |w: usize| w * ROLLOUT_STEPS * 4..w * ROLLOUT_STEPS * 4 + 4;
+        for w in 0..3 {
+            let r = step0(w);
+            assert!(close(
+                &cpu.act.data[r.start * ACT_DIM..r.end * ACT_DIM],
+                &on_gpu.act.data[r.start * ACT_DIM..r.end * ACT_DIM]
+            ));
+            assert!(close(&cpu.logp[r.clone()], &on_gpu.logp[r.clone()]));
+        }
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        assert!((mean(&cpu.ret) - mean(&on_gpu.ret)).abs() < 0.05 * mean(&cpu.ret).abs().max(1.0));
+    }
+
+    /// Auto keeps each part where it was faster, and lets go of the card once nothing runs on it.
+    #[test]
+    fn auto_keeps_each_part_where_it_was_faster() {
+        let Ok(gpu) = crate::gpu::Learner::new(true) else { return };
+        let dir = std::env::temp_dir().join(format!("rl-auto-{}", std::process::id()));
+        let mut t = Trainer::new(&dir, Some(1), Some(1), Options::default(), Box::new(|_| {})).unwrap();
+        (t.gpu, t.comparing) = (Some(gpu), [true, true]);
+        t.timed(FLY, false, 1.0);
+        t.timed(LEARN, false, 1.0);
+        assert_eq!(t.on_gpu, [true, true], "second round tries the card");
+        t.timed(FLY, true, 0.5);
+        t.timed(LEARN, true, 2.0);
+        assert_eq!(t.on_gpu, [true, false]);
+        assert!(t.gpu.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

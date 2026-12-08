@@ -424,7 +424,7 @@ pub fn swap_in(new_dir: &Path, app_dir: &Path, removed: &[String]) -> io::Result
 }
 
 /// `--swap-check <file>`: swap in a copy of the running exe, the part of an update Windows is fussy about,
-/// and write down whether it worked (release.yml runs this on the built app).
+/// and write down whether it worked (build.yml runs this on the built app).
 pub fn swap_check(out: &Path) {
     let e = exe();
     let msg = (|| -> io::Result<()> {

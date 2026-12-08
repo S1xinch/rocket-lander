@@ -1,5 +1,5 @@
 #!/bin/bash
-# Package the built Rust app the way release.yml publishes it, with the same file names the Python releases used,
+# Package the built Rust app the way build.yml publishes it, with the same file names the Python releases used,
 # so every older install (Python or Rust) updates itself to it. Run from the repo root after
 #   cargo build --release -p rocket-lander   (in rust/)
 # Windows (Git Bash): tools/package_rust.sh windows <version>

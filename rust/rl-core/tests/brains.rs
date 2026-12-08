@@ -84,3 +84,22 @@ fn python_brain_loads_trains_and_saves() {
     assert_eq!(tr2.agent.params[0].data, tr.agent.params[0].data);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn guard_stops_putting_back_a_brain_that_only_had_a_lucky_test() {
+    let dir = scratch("guard");
+    let mut tr = Trainer::new(&dir, Some(1), Some(1), Options::default(), Box::new(|_| {})).unwrap();
+    tr.judge(0.55); // a fluke 55%: remembered as the last good brain
+    let lucky = tr.agent.params[0].data.clone();
+    for _ in 0..rl_core::trainer::GIVE_UP {
+        tr.agent.params[0].data.iter_mut().for_each(|v| *v += 1.0);
+        tr.judge(0.0); // put back
+        assert_eq!(tr.agent.params[0].data, lucky);
+    }
+    tr.agent.params[0].data.iter_mut().for_each(|v| *v += 1.0);
+    let new = tr.agent.params[0].data.clone();
+    tr.judge(0.0); // put back GIVE_UP times in a row: keep the new brain
+    assert_eq!(tr.agent.params[0].data, new);
+    assert_eq!((tr.good.as_ref().unwrap().1, tr.put_backs), (0.0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

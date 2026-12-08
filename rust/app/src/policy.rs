@@ -47,11 +47,11 @@ impl Policy {
         Policy { weights: agent.actor().to_vec(), critic: None, meta: json!({"untrained": true}) }
     }
 
-    /// Controls for one rocket, clipped to [-1, 1].
-    pub fn act(&self, obs: &[f32; OBS_DIM]) -> [f64; 3] {
-        let (mu, _) = forward(&self.weights, &Tensor::new(&[1, OBS_DIM], obs.to_vec()));
+    /// Controls for several rockets in one pass through the brain, clipped to [-1, 1].
+    pub fn act_many(&self, obs: &[[f32; OBS_DIM]]) -> Vec<[f64; 3]> {
+        let (mu, _) = forward(&self.weights, &Tensor::new(&[obs.len(), OBS_DIM], obs.concat()));
         let c = |v: f32| v.clamp(-1.0, 1.0) as f64;
-        [c(mu.data[0]), c(mu.data[1]), c(mu.data[2])]
+        mu.data.chunks(mu.cols()).map(|m| [c(m[0]), c(m[1]), c(m[2])]).collect()
     }
 
     /// The critic's guess of the reward still to come, if the brain has one.

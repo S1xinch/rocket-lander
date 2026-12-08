@@ -14,13 +14,14 @@ use rl_core::sim::{Cfg, DT, Level, Outcome, Rocket, WORLDS};
 use rl_core::trainer::{Device, Method, Options, PASS_RATE, commas};
 use rl_core::{brain, files};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub const PANEL_W: f32 = 330.0;
 pub const TOP_H: f32 = 46.0;
 const FLIGHT_STEPS: [u32; 6] = [300, 500, 750, 1000, 1500, 2000];
 const MAP_SIZES: [f64; 4] = [1.0, 1.5, 2.0, 3.0];
+const STEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -664,11 +665,23 @@ impl App {
 
     // ------------------------------------------------------------ stepping
     fn step_flyers(&mut self) {
-        let main = &self.policy;
-        let replay = &self.replay_policies;
-        for f in &mut self.flyers {
-            let p = f.checkpoint.and_then(|i| replay.get(&i)).unwrap_or(main);
-            f.step(|r| p.act(&r.observe()));
+        // one pass through the brain for all rockets flying the same snapshot
+        let mut groups: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
+        for (i, f) in self.flyers.iter().enumerate() {
+            if !f.rocket.done {
+                groups.entry(f.checkpoint.filter(|c| self.replay_policies.contains_key(c))).or_default().push(i);
+            }
+        }
+        let mut acts = vec![[0.0; 3]; self.flyers.len()];
+        for (ckpt, idx) in &groups {
+            let p = ckpt.and_then(|c| self.replay_policies.get(&c)).unwrap_or(&self.policy);
+            let obs: Vec<_> = idx.iter().map(|&i| self.flyers[i].rocket.observe()).collect();
+            for (&i, a) in idx.iter().zip(p.act_many(&obs)) {
+                acts[i] = a;
+            }
+        }
+        for (f, a) in self.flyers.iter_mut().zip(acts) {
+            f.step(|_| a);
         }
     }
 
@@ -898,9 +911,16 @@ impl App {
         let speed = if self.screen == Screen::Replay { speed.max(2.0) } else { speed };
         self.pending_steps =
             (self.pending_steps + ui.input(|i| i.stable_dt).min(0.1) as f64 * 60.0 * speed).min(8.0 * speed);
+        // a frame never spends more than STEP_BUDGET on the rockets: when they can't keep up (a big brain, a busy
+        // computer) they slow down instead of the window, which would otherwise owe ever more steps each frame
+        let t0 = web_time::Instant::now();
         while self.pending_steps >= 1.0 {
             self.update();
             self.pending_steps -= 1.0;
+            if t0.elapsed() > STEP_BUDGET {
+                self.pending_steps = 0.0;
+                break;
+            }
         }
 
         egui::Panel::top("tabs")

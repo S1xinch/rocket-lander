@@ -168,12 +168,12 @@ impl Body {
     }
 
     pub fn load(path: &Path) -> Result<Body, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let text = crate::files::read_to_string(path).map_err(|e| e.to_string())?;
         Body::from_json(&serde_json::from_str(&text).map_err(|e| e.to_string())?)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(&self.to_json()).unwrap_or_default())
+        crate::files::write(path, serde_json::to_string_pretty(&self.to_json()).unwrap_or_default().as_bytes())
     }
 
     pub fn preset(name: &str) -> Option<Body> {
@@ -792,17 +792,12 @@ pub fn evaluate(body: &Body, task: &Task, genomes: &[Vec<f32>], sizes: &[usize],
         }
         (0..w.n).map(|i| w.fitness(i)).collect::<Vec<_>>()
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(genomes.len().max(1));
-        let chunk = genomes.len().div_ceil(threads).max(1);
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = genomes.chunks(chunk).map(|c| sc.spawn(move || run(c))).collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    run(genomes)
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(genomes.len().max(1));
+    let chunk = genomes.len().div_ceil(threads).max(1);
+    let run = &run;
+    let jobs: Vec<Box<dyn FnOnce() -> Vec<f64> + Send>> =
+        genomes.chunks(chunk).map(|c| Box::new(move || run(c)) as Box<dyn FnOnce() -> Vec<f64> + Send>).collect();
+    crate::run_all(jobs).into_iter().flatten().collect()
 }
 
 // ---------------------------------------------------------------- evolution
@@ -1008,8 +1003,7 @@ impl Evolution {
         };
         let floats =
             |k: &str| d.get(k).and_then(Array::f32).map(|(_, v)| v.iter().map(|&x| x as f64).collect::<Vec<_>>());
-        let seed =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64);
+        let seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64);
         let mut e = Evolution::new(body, task, 1, hidden, seed, world, shape);
         e.genomes = rows("genomes")?;
         if e.genomes.is_empty() {

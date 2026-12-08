@@ -124,7 +124,8 @@ pub fn np_max(a: f64, b: f64) -> f64 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Serializes to the same dict as dataclasses.asdict (what from_json reads).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Level {
     pub pad_x: f64,
     pub pad_top: f64,

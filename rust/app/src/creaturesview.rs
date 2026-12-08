@@ -1,6 +1,7 @@
 //! The Creatures tab (creatureview.py and evolver.py): build a creature from joints, bones, muscles and wings,
 //! evolve a brain that moves it on a background thread, and keep the best ones in a gallery.
 
+use crate::background::{Background, Job};
 use crate::brainview::{self, BrainView};
 use crate::settings::{self, Settings};
 use crate::theme::Theme;
@@ -10,14 +11,12 @@ use rl_core::creatures::{
     self as cr, BRAINS, Body, Brain, Evolution, MAX_JOINTS, MIN_LEN, MUSCLE_RANGE, PRESETS, TASK_KEYS, Task, WORLDS,
     World, input_names, interp, layer_sizes, make_world, n_genes, n_shape, random_genome,
 };
+use rl_core::files;
 use rl_core::levels::Rng;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use web_time::Instant;
 
 const BUILD_SCALE: f32 = 80.0; // points per metre in the editor
 const EVOLVE_SCALE: f32 = 55.0;
@@ -60,7 +59,7 @@ fn muscle_label(k: usize, v: f64) -> String {
 // ---------------------------------------------------------------- files (evolver.py)
 pub fn folder() -> PathBuf {
     let d = settings::app_dir().join("creatures");
-    let _ = std::fs::create_dir_all(&d);
+    let _ = files::create_dir_all(&d);
     d
 }
 
@@ -79,18 +78,12 @@ fn evo_path(d: &Path, task: &str, world: &str, shape: bool) -> PathBuf {
 }
 
 fn progress_files(d: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(d)
-        .map(|r| {
-            r.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("evolution_") && n.ends_with(".npz"))
-                })
-                .collect()
+    files::list(d)
+        .into_iter()
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("evolution_") && n.ends_with(".npz"))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 #[derive(Clone)]
@@ -117,11 +110,11 @@ fn load_evolution(d: &Path, s: &Setup) -> Option<Evolution> {
 }
 
 fn seed() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64)
 }
 
 /// What the app needs to show progress and replay the latest generation.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     gen_n: u64,
     history: Vec<(f64, f64)>,
@@ -144,60 +137,116 @@ fn snapshot(e: &Evolution) -> Snapshot {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Msg {
     Gen(Snapshot, f64),
     Stopped(Snapshot),
     Error(String),
 }
 
-/// Evolution on its own thread, so the app stays smooth while generations run (evolver.background).
+/// Evolution in the background, so the app stays smooth while generations run (evolver.background).
 struct Evolving {
     rx: Receiver<Msg>,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    bg: Background,
+}
+
+struct Run {
+    evo: Evolution,
+    path: PathBuf,
+    tx: Sender<Msg>,
+    last_save: Instant,
+    repaint: Box<dyn Fn() + Send>,
+}
+
+impl Job for Run {
+    fn step(&mut self) -> bool {
+        let t0 = Instant::now();
+        self.evo.step();
+        let _ = self.tx.send(Msg::Gen(snapshot(&self.evo), t0.elapsed().as_secs_f64()));
+        (self.repaint)();
+        if self.last_save.elapsed().as_secs() > 10 {
+            if let Err(e) = self.evo.save(&self.path) {
+                let _ = self.tx.send(Msg::Error(format!("Couldn't save: {e}")));
+            }
+            self.last_save = Instant::now();
+        }
+        true
+    }
+
+    fn finish(self: Box<Self>) {
+        if let Err(e) = self.evo.save(&self.path) {
+            let _ = self.tx.send(Msg::Error(format!("Couldn't save: {e}")));
+        }
+        let _ = self.tx.send(Msg::Stopped(snapshot(&self.evo)));
+        (self.repaint)();
+    }
+}
+
+fn begin(d: &Path, s: &Setup, repaint: Box<dyn Fn() + Send>) -> (Receiver<Msg>, Run) {
+    let (tx, rx) = channel();
+    let evo = load_evolution(d, s)
+        .unwrap_or_else(|| Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape));
+    let path = evo_path(d, s.task.key, &s.world, s.shape);
+    (rx, Run { evo, path, tx, last_save: Instant::now(), repaint })
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn spec(d: &Path, s: &Setup) -> Value {
+    json!({"dir": d, "body": s.body.to_json(), "task": s.task.key, "pop": s.pop, "hidden": s.hidden,
+        "world": s.world, "shape": s.shape})
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn from_spec(v: &Value) -> Option<(PathBuf, Setup)> {
+    let setup = Setup {
+        body: Body::from_json(&v["body"]).ok()?,
+        task: cr::task(v["task"].as_str()?)?,
+        pop: v["pop"].as_u64()? as usize,
+        hidden: v["hidden"].as_array()?.iter().map(|h| h.as_u64().map(|h| h as usize)).collect::<Option<_>>()?,
+        world: v["world"].as_str()?.into(),
+        shape: v["shape"].as_bool()?,
+    };
+    Some((PathBuf::from(v["dir"].as_str()?), setup))
+}
+
+/// The worker's side of the web page: start evolving from what Evolving::start sent.
+#[cfg(target_arch = "wasm32")]
+pub fn remote(v: &Value) -> crate::background::Remote {
+    let Some((d, s)) = from_spec(v) else {
+        let err = serde_json::to_value(Msg::Error("Couldn't read the evolution settings.".into())).unwrap();
+        return (None, Box::new(move || vec![err.clone()]));
+    };
+    let (rx, run) = begin(&d, &s, Box::new(|| {}));
+    let drain = move || rx.try_iter().filter_map(|m| serde_json::to_value(m).ok()).collect();
+    (Some(Box::new(run) as Box<dyn Job>), Box::new(drain))
 }
 
 impl Evolving {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(d: PathBuf, s: Setup, repaint: impl Fn() + Send + 'static) -> Evolving {
+        let (rx, run) = begin(&d, &s, Box::new(repaint));
+        Evolving { rx, bg: Background::start(run) }
+    }
+
+    /// In a browser, evolution runs in a worker so the page stays smooth.
+    #[cfg(target_arch = "wasm32")]
     fn start(d: PathBuf, s: Setup, repaint: impl Fn() + Send + 'static) -> Evolving {
         let (tx, rx) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let handle = std::thread::spawn(move || {
-            let mut evo = load_evolution(&d, &s).unwrap_or_else(|| {
-                Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape)
-            });
-            let path = evo_path(&d, s.task.key, &s.world, s.shape);
-            let mut last_save = Instant::now();
-            while !flag.load(Ordering::Relaxed) {
-                let t0 = Instant::now();
-                evo.step();
-                let _ = tx.send(Msg::Gen(snapshot(&evo), t0.elapsed().as_secs_f64()));
-                repaint();
-                if last_save.elapsed().as_secs() > 10 {
-                    if let Err(e) = evo.save(&path) {
-                        let _ = tx.send(Msg::Error(format!("Couldn't save: {e}")));
-                    }
-                    last_save = Instant::now();
-                }
+        let bg = Background::start_remote("evolve", spec(&d, &s), &d, move |v| {
+            if let Ok(m) = serde_json::from_value(v.clone()) {
+                let _ = tx.send(m);
             }
-            if let Err(e) = evo.save(&path) {
-                let _ = tx.send(Msg::Error(format!("Couldn't save: {e}")));
-            }
-            let _ = tx.send(Msg::Stopped(snapshot(&evo)));
             repaint();
         });
-        Evolving { rx, stop, handle: Some(handle) }
+        Evolving { rx, bg }
     }
 
     fn running(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+        self.bg.running()
     }
 
     fn stop_and_wait(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.bg.stop_and_wait();
     }
 }
 
@@ -214,15 +263,14 @@ struct GalleryEntry {
 }
 
 fn gallery(d: &Path) -> Vec<GalleryEntry> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(d.join("gallery"))
-        .map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
-        .unwrap_or_default();
+    let mut paths: Vec<PathBuf> =
+        files::list(&d.join("gallery")).into_iter().filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     paths.reverse(); // newest first
     paths
         .into_iter()
         .filter_map(|path| {
-            let e: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let e: Value = serde_json::from_str(&files::read_to_string(&path).ok()?).ok()?;
             let task = e["task"].as_str()?.to_string();
             let world = e["world"].as_str()?.to_string();
             if cr::task(&task).is_none() || !WORLDS.iter().any(|w| w.0 == world) {
@@ -253,7 +301,7 @@ fn gallery(d: &Path) -> Vec<GalleryEntry> {
 
 fn timestamp() -> (String, String) {
     // local time is not in std; UTC from the clock keeps the names sortable, like Python's local-time stamps
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let s = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
     let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
     let (h, m, sec) = (rem / 3600, rem % 3600 / 60, rem % 60);
     // civil date from days since 1970 (Howard Hinnant's algorithm)
@@ -415,9 +463,17 @@ impl Creatures {
         self.status = "Not evolving".into();
     }
 
+    /// The Stop button: finish this generation and save, without making the app wait.
+    fn request_stop(&mut self) {
+        if let Some(e) = &self.evolving {
+            e.bg.request_stop();
+            self.status = "Stopping...".into();
+        }
+    }
+
     pub fn poll(&mut self) {
         let Some(e) = &self.evolving else { return };
-        let mut fresh = false;
+        let (mut fresh, mut stopped) = (false, false);
         while let Ok(msg) = e.rx.try_recv() {
             match msg {
                 Msg::Gen(s, secs) => {
@@ -426,9 +482,16 @@ impl Creatures {
                     self.info = Some(s);
                     fresh = true;
                 }
-                Msg::Stopped(s) => self.info = Some(s),
+                Msg::Stopped(s) => {
+                    self.info = Some(s);
+                    stopped = true;
+                }
                 Msg::Error(err) => self.note = err,
             }
+        }
+        if stopped {
+            self.evolving = None;
+            self.status = "Not evolving".into();
         }
         if fresh && self.replay.as_ref().is_some_and(|r| r.fits.is_none()) {
             self.replay = None; // random brains were showing: show the first real generation now
@@ -558,10 +621,10 @@ impl Creatures {
 
     fn changed(&mut self, cfg: &Settings) {
         let _ = self.body.save(&body_path(&self.dir));
-        let files = progress_files(&self.dir);
-        if !files.is_empty() {
-            for f in files {
-                let _ = std::fs::remove_file(f);
+        let old = progress_files(&self.dir);
+        if !old.is_empty() {
+            for f in old {
+                let _ = files::remove_file(&f);
             }
             self.note = "The body changed, so evolution starts over.".into();
         }
@@ -723,7 +786,7 @@ impl Creatures {
             return;
         };
         let g = self.dir.join("gallery");
-        let _ = std::fs::create_dir_all(&g);
+        let _ = files::create_dir_all(&g);
         let (stamp, saved) = timestamp();
         let mut path = g.join(format!("{stamp}.json"));
         let mut i = 1;
@@ -748,7 +811,7 @@ impl Creatures {
             self.confirm_delete = true;
             return;
         }
-        if let Err(e) = std::fs::remove_file(&self.items[i].path) {
+        if let Err(e) = files::remove_file(&self.items[i].path) {
             self.note = format!("Couldn't delete it: {e}");
         }
         self.pick = None;
@@ -763,7 +826,7 @@ impl Creatures {
         self.confirm_reset = false;
         self.stop();
         let s = self.setup(cfg);
-        let _ = std::fs::remove_file(evo_path(&self.dir, s.task.key, &s.world, s.shape));
+        let _ = files::remove_file(&evo_path(&self.dir, s.task.key, &s.world, s.shape));
         self.load_progress(cfg);
     }
 
@@ -902,7 +965,7 @@ impl Creatures {
             .add_sized([w, 40.0], crate::app::btn(t, if running { "Stop evolving" } else { "Start evolving" }, running))
             .clicked()
         {
-            if running { self.stop() } else { self.start(cfg, ctx) }
+            if running { self.request_stop() } else { self.start(cfg, ctx) }
         }
         muted(ui, if self.status.is_empty() { "Not evolving" } else { &self.status });
         ui.add_space(4.0);

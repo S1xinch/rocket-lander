@@ -103,7 +103,8 @@ fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
 
 /// Every float array at full float64 precision (read() keeps float32), for checking against Python's float64 maths.
 pub fn read_f64(path: &Path) -> std::io::Result<Wide> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|e| bad(format!("{path:?}: {e}")))?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(crate::files::read(path)?))
+        .map_err(|e| bad(format!("{path:?}: {e}")))?;
     let mut out = BTreeMap::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
@@ -123,7 +124,8 @@ pub fn read_f64(path: &Path) -> std::io::Result<Wide> {
 }
 
 pub fn read(path: &Path) -> std::io::Result<Npz> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|e| bad(format!("{path:?}: {e}")))?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(crate::files::read(path)?))
+        .map_err(|e| bad(format!("{path:?}: {e}")))?;
     let mut out = Npz::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
@@ -166,32 +168,15 @@ fn npy_bytes(a: &Array) -> Vec<u8> {
 
 /// Write like np.savez (uncompressed), next to the file and swapped in, so a crash never leaves half a file.
 pub fn write(path: &Path, arrays: &Npz) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp.npz");
-    {
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored)
-            .large_file(true);
-        for (name, a) in arrays {
-            zip.start_file(format!("{name}.npy"), opts).map_err(|e| bad(e.to_string()))?;
-            zip.write_all(&npy_bytes(a))?;
-        }
-        zip.finish().map_err(|e| bad(e.to_string()))?;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+    for (name, a) in arrays {
+        zip.start_file(format!("{name}.npy"), opts).map_err(|e| bad(e.to_string()))?;
+        zip.write_all(&npy_bytes(a))?;
     }
-    swap_in(&tmp, path)
-}
-
-/// Replace `path` with `tmp`, retrying for a second: on Windows a virus scanner or the app may hold the file briefly.
-pub fn swap_in(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    for tries in 0..20 {
-        match std::fs::rename(tmp, path) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 19 => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            r => return r,
-        }
-    }
-    unreachable!()
+    let bytes = zip.finish().map_err(|e| bad(e.to_string()))?.into_inner();
+    crate::files::write_atomic(path, &bytes)
 }
 
 #[cfg(test)]

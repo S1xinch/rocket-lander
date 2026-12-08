@@ -170,3 +170,19 @@ fn growing_a_brain_keeps_what_it_learned_and_shrinking_starts_fresh() {
     assert!(!dir.join("policy.npz").exists() && brain_shape(&dir) == [32]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn options_survive_a_trip_through_json() {
+    use rl_core::levels::make_level;
+    use rl_core::sim::Cfg;
+    use rl_core::trainer::Method;
+    let cfg = Cfg { map: 1.5, max_steps: 900, surprises: true, failures: true, random_spawn: true };
+    let mut lv = make_level(6, &mut rl_core::levels::Rng::new(3), &cfg);
+    lv.checkpoint = Some((4.0, 30.0));
+    lv.name = "My level".into();
+    let o = Options { cfg, method: Method::Sac, focus_level: 4, sandbox: Some(lv) };
+    let back = Options::from_json(&o.to_json()).unwrap();
+    assert_eq!((back.cfg, back.method, back.focus_level), (o.cfg, o.method, o.focus_level));
+    assert_eq!(back.sandbox, o.sandbox);
+    assert!(Options::from_json(&Options::default().to_json()).unwrap().sandbox.is_none());
+}

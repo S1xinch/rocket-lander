@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
     paths: ["rust/**", "tools/record_parity.py", "rocketlander/sim.py", "rocketlander/levels.py", ".github/workflows/rust.yml"]
+  workflow_dispatch: # run from main to publish the web page now
 
 jobs:
   parity:
@@ -30,8 +31,8 @@ jobs:
       - run: cargo clippy --release --all-targets -- -D warnings
       - name: Unit and parity tests
         run: cargo test --release --workspace -- --nocapture
-      - name: Builds for the browser
-        run: cargo build --release -p rl-core --lib --target wasm32-unknown-unknown
+      - name: The web app passes clippy too
+        run: cargo clippy --release -p rocket-lander --target wasm32-unknown-unknown -- -D warnings
       - name: Speed
         run: cargo run --release -p rl-core --bin rl-bench 2
 
@@ -48,3 +49,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p rocket-lander
+
+  web:
+    # the web page (rust/web): built on every run, published to GitHub Pages from main
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen at the version in Cargo.lock
+        run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+      - run: ./web/build.sh
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: rust/web/dist
+
+  pages:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [parity, web]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

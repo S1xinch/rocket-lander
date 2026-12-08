@@ -28,6 +28,8 @@ impl Array {
 }
 
 pub type Npz = BTreeMap<String, Array>;
+/// Float arrays at float64: name -> (shape, values).
+pub type Wide = BTreeMap<String, (Vec<usize>, Vec<f64>)>;
 
 fn bad(msg: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
@@ -41,7 +43,8 @@ fn header_field<'a>(h: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim().trim_matches('\''))
 }
 
-fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
+/// A .npy file's dtype, shape and data bytes.
+fn npy_parts(bytes: &[u8]) -> std::io::Result<(String, Vec<usize>, &[u8])> {
     if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
         return Err(bad("not a .npy array".into()));
     }
@@ -62,6 +65,12 @@ fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().parse().map_err(|_| bad(format!("bad shape in {header}"))))
         .collect::<Result<_, _>>()?;
+    Ok((descr.to_string(), shape, data))
+}
+
+fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
+    let (descr, shape, data) = npy_parts(bytes)?;
+    let descr = descr.as_str();
     let n: usize = shape.iter().product();
     let chunks = |size: usize| {
         if data.len() < n * size {
@@ -78,6 +87,7 @@ fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
         "<i4" => {
             Array::I64(shape.clone(), chunks(4)?.map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect())
         }
+        "|b1" => Array::I64(shape.clone(), chunks(1)?.map(|c| (c[0] != 0) as i64).collect()),
         d if d.starts_with("<U") => {
             // UTF-32 code points, padded with zeros
             let chars = chunks(4 * d[2..].parse::<usize>().map_err(|_| bad(format!("bad dtype {d}")))?)?
@@ -89,6 +99,27 @@ fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
         }
         d => return Err(bad(format!("unsupported dtype {d}"))),
     })
+}
+
+/// Every float array at full float64 precision (read() keeps float32), for checking against Python's float64 maths.
+pub fn read_f64(path: &Path) -> std::io::Result<Wide> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|e| bad(format!("{path:?}: {e}")))?;
+    let mut out = BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
+        let name = f.name().map_err(|e| bad(e.to_string()))?.trim_end_matches(".npy").to_string();
+        let mut bytes = vec![];
+        f.read_to_end(&mut bytes)?;
+        let (descr, shape, data) = npy_parts(&bytes)?;
+        let n: usize = shape.iter().product();
+        let vals: Vec<f64> = match descr.as_str() {
+            "<f8" => data.as_chunks::<8>().0.iter().take(n).map(|c| f64::from_le_bytes(*c)).collect(),
+            "<f4" => data.as_chunks::<4>().0.iter().take(n).map(|c| f32::from_le_bytes(*c) as f64).collect(),
+            _ => continue,
+        };
+        out.insert(name, (shape, vals));
+    }
+    Ok(out)
 }
 
 pub fn read(path: &Path) -> std::io::Result<Npz> {

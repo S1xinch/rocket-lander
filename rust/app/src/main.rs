@@ -1,6 +1,8 @@
 //! Rocket Lander desktop app (eframe + wgpu). `--selftest <prefix>` saves a screenshot of each tab and quits.
 
 mod app;
+mod brainview;
+mod creaturesview;
 mod policy;
 mod settings;
 mod style;

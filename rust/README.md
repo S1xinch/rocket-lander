@@ -68,4 +68,16 @@ cargo run --release -p rocket-lander                       # the app
 cargo run --release -p rocket-lander -- --selftest shot_   # saves a screenshot of each tab and quits
 ```
 
-Not ported yet: the Brain tab and Creatures (milestone 5), the updater and error log (milestone 7).
+Not ported yet: the updater and error log (milestone 7).
+
+## Milestone 5: Creatures and the Brain tab
+
+`rl-core/src/creatures.rs` is `creatures.py`: bodies, tasks, the spring physics and the genetic algorithm. The test
+loads Python's state at every tick of six body, task and world mixes, steps it once, and checks every position,
+speed, muscle and score against Python (they agree to about 1e-14). Evolution files and the gallery are the same
+as Python's, so creatures carry on in either version. A generation of 200 creatures takes about 0.08 s instead of
+2.2 s, split over all CPU cores.
+
+The app gains the Creatures tab (Build, Evolve on a background thread, Gallery, and each creature's brain) and the
+Brain tab (live network view with zoom, live signal, chain tracing, the confidence meter, the input/output graph
+with its polynomial, and the brain builder that grows or shrinks the rocket's brain).

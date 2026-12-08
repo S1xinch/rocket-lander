@@ -102,6 +102,18 @@ def test_sac_learns_saves_and_picks_up_again(tmp_path, monkeypatch):
     assert np.array_equal(tr.sac.log_std, again.sac.log_std)
 
 
+def test_sac_holds_a_handed_over_brain_until_its_critics_know_it(tmp_path):
+    from rocketlander.sac import SAC, CRITIC_WARMUP, HANDOVER
+    sac = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
+    assert sac.actor_wait == CRITIC_WARMUP and sac.hold == HANDOVER     # fresh critics: learn first, then hold
+    sac.save(str(tmp_path / "sac.npz"), steps=500)
+    again = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
+    assert again.load(str(tmp_path / "sac.npz"), steps=500) == "" and again.actor_wait == again.hold == 0
+    later = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
+    assert later.load(str(tmp_path / "sac.npz"), steps=900) == ""      # PPO or ES trained it since
+    assert later.actor_wait == CRITIC_WARMUP and later.hold == HANDOVER
+
+
 def test_sac_critics_that_dont_fit_say_why(tmp_path):
     from rocketlander.sac import SAC
     small = SAC(Agent(OBS_DIM, ACT_DIM, hidden=(16,), seed=1), np.random.default_rng(0), 10, 4, 1)
@@ -111,3 +123,21 @@ def test_sac_critics_that_dont_fit_say_why(tmp_path):
     assert small.load(str(tmp_path / "sac.npz")) == ""
     (tmp_path / "bad.npz").write_bytes(b"not a zip")
     assert small.load(str(tmp_path / "bad.npz"))
+
+
+def test_guard_puts_back_a_brain_a_method_wrecked(tmp_path):
+    tr = trainer.Trainer(str(tmp_path), n_workers=1, seed=1, method="sac", log=lambda *_: None)
+    assert 0 <= tr.exam() <= 1
+    scores = iter([0.8, 0.75, 0.3])
+    tr.exam = lambda: next(scores)
+    tr.guard()                                    # 80%: remembered as the last good brain
+    kept = [p.copy() for p in tr.agent.actor.params]
+    tr.agent.actor.params[0] += 0.5
+    tr.guard()                                    # 75%: close enough, becomes the last good brain
+    assert tr.good[1] == 0.75 and np.array_equal(tr.good[0][0], tr.agent.actor.params[0])
+    good = tr.agent.actor.params[0].copy()
+    tr.agent.actor.params[0] += 3.0
+    tr.sac.hold = 0
+    tr.guard()                                    # 30%: wrecked, so the 75% brain comes back
+    assert np.array_equal(tr.agent.actor.params[0], good) and not np.array_equal(good, kept[0])
+    assert tr.sac.hold > 0                        # and SAC holds it again while it relearns

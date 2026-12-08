@@ -94,4 +94,17 @@ that folder with any static server. CI builds it on every run and publishes it t
   smooth. Pages have one thread each, so training uses one CPU core: about 8,000 steps/s in headless Chromium in
   the cloud, against 25,000 for one native thread.
 - Screens smaller than 1000 x 820 (phones) show the whole app scaled down; landscape works best.
-- `index.html#selftest=N` opens selftest tab N, for browser tests.
+- `play/index.html#selftest=N` opens selftest tab N, for browser tests.
+
+## Milestone 7: switch-over release
+
+- `app/src/updater.rs` is `updater.py`: it reads the same release files (manifest, packs, full zips) and swaps
+  files the same way, so Python installs update to the Rust app and the Rust app updates itself. Moving over from
+  Python, the old `_internal` folder is set aside and removed on the next start.
+- Settings gains the update rows (check on open, install automatically, check now, install) and the error log
+  buttons; crashes go to `error.log` next to the settings. `--swap-check <file>` tests the file swap.
+- `tools/package_rust.sh` packages the build with the old file names: `RocketLander-windows.zip`,
+  `RocketLander-GPU-windows.zip` (the same exe under the GPU edition's name, so its shortcuts keep working),
+  `RocketLander.exe`, `manifest-{win,gpu}.json` and packs, `RocketLander-mac.zip` and `RocketLander.dmg`.
+  `.github/workflows/release.yml` builds and publishes them when a new version in `app/Cargo.toml` reaches main.
+- The site (`web/`): a download page that offers the right file for Windows or Mac, and the web app under `play/`.

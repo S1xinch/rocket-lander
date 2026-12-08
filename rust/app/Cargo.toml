@@ -1,6 +1,6 @@
 [package]
 name = "rocket-lander"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,9 @@ web-time = "1"
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 crc32fast = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
@@ -21,3 +24,6 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Document", "Window", "Location", "HtmlCanvasElement", "Element", "Worker", "WorkerOptions", "WorkerType", "MessageEvent"] }
 log = "0.4"
+
+[build-dependencies]
+winresource = "0.1"

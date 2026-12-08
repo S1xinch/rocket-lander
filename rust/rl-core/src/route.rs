@@ -299,7 +299,11 @@ fn runs(ny: usize, nx: usize, wts: &[Vec<f64>]) -> Vec<(Vec<usize>, Vec<f64>, Ve
                     cells.push(c);
                     csum.push(s);
                 };
-                if rev { line.iter().rev().for_each(|&c| push(c)) } else { line.iter().for_each(|&c| push(c)) }
+                if rev {
+                    line.iter().rev().for_each(|&c| push(c))
+                } else {
+                    line.iter().for_each(|&c| push(c))
+                }
                 ends.push(cells.len());
             }
             out.push((cells, csum, ends));

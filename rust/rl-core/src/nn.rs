@@ -79,7 +79,7 @@ fn gemm(a: &Tensor, ta: bool, b: &Tensor, tb: bool) -> Tensor {
 /// tanh in a form the compiler can vectorise (std's calls libm one value at a time, which made forward passes
 /// 3x slower than numpy). Cephes tanhf: a polynomial near zero, 1 - 2/(e^2x + 1) further out; within 2 ulp.
 #[inline]
-fn tanh(x: f32) -> f32 {
+pub(crate) fn tanh(x: f32) -> f32 {
     let ax = x.abs();
     let z = x * x;
     let near = x + x
@@ -123,6 +123,16 @@ pub fn forward(params: &[Tensor], x: &Tensor) -> (Tensor, Vec<Tensor>) {
 
 /// Gradients for every weight, given the gradient of the loss at the output.
 pub fn backward(params: &[Tensor], acts: &[Tensor], grad_out: &Tensor) -> Vec<Tensor> {
+    backward_full(params, acts, grad_out, false).0
+}
+
+/// Weight gradients and the gradient for the input (MLP.backward with input_grad=True).
+pub fn backward_input(params: &[Tensor], acts: &[Tensor], grad_out: &Tensor) -> (Vec<Tensor>, Tensor) {
+    let (g, x) = backward_full(params, acts, grad_out, true);
+    (g, x.unwrap())
+}
+
+fn backward_full(params: &[Tensor], acts: &[Tensor], grad_out: &Tensor, input: bool) -> (Vec<Tensor>, Option<Tensor>) {
     let n = params.len() / 2;
     let mut grads = vec![Tensor::zeros(&[0]); params.len()];
     let mut g = grad_out.clone();
@@ -139,7 +149,8 @@ pub fn backward(params: &[Tensor], acts: &[Tensor], grad_out: &Tensor) -> Vec<Te
             g = gemm(&g, false, &params[2 * i], true).zip(&acts[i], |gv, a| gv * (1.0 - a * a));
         }
     }
-    grads
+    let x = input.then(|| gemm(&g, false, &params[0], true));
+    (grads, x)
 }
 
 /// Weights like MLP.__init__: He-scaled normal hidden layers, a small output layer, zero biases.

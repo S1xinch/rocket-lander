@@ -91,6 +91,7 @@ jobs:
         run: cargo run --release -p rl-core --bin rl-bench 2
 
   app:
+    name: app (${{ matrix.kind }})
     needs: version
     strategy:
       matrix:

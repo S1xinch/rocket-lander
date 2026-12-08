@@ -106,5 +106,5 @@ that folder with any static server. CI builds it on every run and publishes it t
 - `tools/package_rust.sh` packages the build with the old file names: `RocketLander-windows.zip`,
   `RocketLander-GPU-windows.zip` (the same exe under the GPU edition's name, so its shortcuts keep working),
   `RocketLander.exe`, `manifest-{win,gpu}.json` and packs, `RocketLander-mac.zip` and `RocketLander.dmg`.
-  `.github/workflows/release.yml` builds and publishes them when a new version in `app/Cargo.toml` reaches main.
+  `.github/workflows/build.yml` builds and publishes them when a new version in `app/Cargo.toml` reaches main.
 - The site (`web/`): a download page that offers the right file for Windows or Mac, and the web app under `play/`.

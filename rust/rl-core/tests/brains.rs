@@ -180,7 +180,8 @@ fn options_survive_a_trip_through_json() {
     let mut lv = make_level(6, &mut rl_core::levels::Rng::new(3), &cfg);
     lv.checkpoint = Some((4.0, 30.0));
     lv.name = "My level".into();
-    let o = Options { cfg, method: Method::Sac, focus_level: 4, sandbox: Some(lv) };
+    let o =
+        Options { cfg, method: Method::Sac, focus_level: 4, sandbox: Some(lv), device: rl_core::trainer::Device::Gpu };
     let back = Options::from_json(&o.to_json()).unwrap();
     assert_eq!((back.cfg, back.method, back.focus_level), (o.cfg, o.method, o.focus_level));
     assert_eq!(back.sandbox, o.sandbox);

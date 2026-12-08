@@ -36,7 +36,8 @@ fn main() {
     if reset {
         rl_core::brain::reset_brain(&brain);
     }
-    let opts = Options::from_json(&serde_json::json!({ "map_size": map, "method": method, "train_device": device })).unwrap();
+    let opts =
+        Options::from_json(&serde_json::json!({ "map_size": map, "method": method, "train_device": device })).unwrap();
     let mut tr = Trainer::new(&brain, workers, seed, opts, Box::new(|m| println!("{m}")))
         .unwrap_or_else(|e| exit(&e.to_string()));
     tr.start_workers().unwrap_or_else(|e| exit(&e));

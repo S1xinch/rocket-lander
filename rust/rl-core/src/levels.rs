@@ -48,6 +48,20 @@ impl Rng {
     pub fn choose<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.integers(0, items.len() as i64) as usize]
     }
+    /// Standard normal (Box-Muller). numpy uses a ziggurat, so the numbers differ but the distribution doesn't.
+    pub fn normal(&mut self) -> f64 {
+        let u1 = 1.0 - self.random(); // (0, 1], so the log is finite
+        let u2 = self.random();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+    /// rng.permutation(n)
+    pub fn permutation(&mut self, n: usize) -> Vec<usize> {
+        let mut p: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            p.swap(i, self.integers(0, i as i64 + 1) as usize);
+        }
+        p
+    }
     /// rng.choice([-1, 1])
     pub fn sign(&mut self) -> f64 {
         self.choose(&[-1.0, 1.0])

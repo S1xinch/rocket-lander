@@ -31,3 +31,20 @@ What the parity tests check against the Python simulator:
 Python behaviours that a plain translation gets wrong, each with a test: `round()` sending halves to even (pad slot,
 block counts), `x.round(6)` in route arrow ties, float `%` taking the divisor's sign, numpy keeping NaN through
 min/max, `argsort` order on ties, and float32 storage with float64 maths in route maps.
+
+## Milestone 2: PPO training
+
+`rl-core` now trains brains with PPO the way `trainer.py` does (worker threads instead of processes), and reads and
+writes the same brain folder: `policy.npz`, `state.npz`, `progress.json`, `shape.json` and checkpoints. Brains from
+older versions get the same upgrades as in Python (new sensor inputs, side thrusters), and Python can carry on
+training a brain that Rust saved.
+
+```
+cargo run --release --bin rl-train -- --brain mybrain --workers 3 --steps 2000000   # like train.py
+python tools/learning_curve.py --impl rust --seed 1 --out curves/rust-1.json      # learning speed vs Python
+python tools/learning_curve.py --summary curves/*.json
+```
+
+The tests check the network maths, gradients (with and without the smoothness terms), Adam and GAE against
+Python within float32 rounding, and that an old Python brain upgrades to exactly the same files. Training runs
+can't match step for step (different random numbers), so learning speed is compared over 5 seeds.

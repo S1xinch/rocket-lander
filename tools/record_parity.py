@@ -7,6 +7,8 @@ Writes into rust/fixtures/ (not committed; CI regenerates it):
   summary.json               how thousands more flights end (closed-loop, actions from parity_action)
   routes.json + routes.bin   route-map distance and arrow grids
   level_stats.json           what the level generators produce on average, per level and setup
+  learn.npz                  PPO maths on fixed weights and batches: forward, gradients, Adam, GAE
+  brains/                    brain folders written by Python: a trained one, and an old one before and after upgrading
 Actions come from parity_action, a formula the Rust tests compute the same way, so only levels need storing.
 """
 from __future__ import annotations
@@ -196,6 +198,80 @@ def record_level_stats(n):
     return {"fields": STAT_FIELDS, "rows": out}
 
 
+def record_learning(out):
+    """PPO maths with fixed inputs. numpy's random numbers can't be reproduced in Rust, so everything random
+    (starting weights, minibatch order, noise) is saved as an input."""
+    from rocketlander.ppo import Adam, Agent, gae
+    rng = np.random.default_rng(7)
+    agent = Agent(sim.OBS_DIM, sim.ACT_DIM, (32, 24), seed=3)
+    agent.log_std[:] = [-0.4, -0.7, -0.5]
+    B = 300
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)
+    d = {f"p{i}": p.copy() for i, p in enumerate(agent.all_params())}
+    obs, obs_next, noise = f32(B, sim.OBS_DIM), f32(B, sim.OBS_DIM), 0.05 * f32(B, sim.OBS_DIM)
+    act, adv, ret = f32(B, sim.ACT_DIM), f32(B), 3 * f32(B)
+    has_next = (rng.random(B) > 0.1).astype(np.float32)
+    mu, _ = agent.actor.forward(obs)
+    old_logp = agent.log_prob(act, mu) + 0.3 * f32(B)        # some ratios outside the clip range
+    d.update(obs=obs, obs_next=obs_next, noise=noise, act=act, adv=adv, ret=ret, has_next=has_next, old_logp=old_logp,
+             mu=mu, value=agent.value(obs), logp=agent.log_prob(act, mu))
+    grads, stats = agent.losses_and_grads(obs, act, old_logp, adv, ret, obs_next=obs_next, has_next=has_next,
+                                          noise=noise, caps_scale=0.7)
+    d.update({f"g{i}": g for i, g in enumerate(grads)})
+    d["stats"] = np.array([stats[k] for k in ("pi_loss", "v_loss", "caps_time", "caps_space", "clip_frac", "approx_kl")])
+    plain, _ = agent.losses_and_grads(obs, act, old_logp, adv, ret)
+    d.update({f"plain{i}": g for i, g in enumerate(plain)})
+    # two optimiser steps as Agent.update takes them: clip the whole gradient to norm 0.5, then Adam
+    opt = Adam(agent.all_params(), 3e-4)
+    for step in (1, 2):
+        g = [x * (step * 0.7) for x in grads]
+        norm = float(np.sqrt(sum((x ** 2).sum() for x in g)))
+        if norm > 0.5:
+            g = [x * (0.5 / norm) for x in g]
+        opt.step(agent.all_params(), g)
+        d.update({f"after{step}_{i}": p.copy() for i, p in enumerate(agent.all_params())})
+    d["adv_norm"] = (adv - adv.mean()) / (adv.std() + 1e-8)
+    T, N = 50, 7
+    rew, val = f32(T, N), f32(T, N)
+    dones = (rng.random((T, N)) < 0.1).astype(np.float32)
+    last = f32(N)
+    a, r = gae(rew, val, dones, last)
+    d.update(gae_rew=rew, gae_val=val, gae_done=dones, gae_last=last, gae_adv=a, gae_ret=r)
+    np.savez(os.path.join(out, "learn.npz"), **d)
+
+
+def record_brains(out):
+    """A brain trained for two rounds by Python, and an old-format brain before and after Python upgrades it."""
+    import shutil
+    from rocketlander import trainer
+    from rocketlander.ppo import Agent
+    root = os.path.join(out, "brains")
+    shutil.rmtree(root, ignore_errors=True)
+    setup(SETUPS[0])
+    tr = trainer.Trainer(os.path.join(root, "trained"), n_workers=1, seed=5, log=lambda *_: None, mlx=False)
+    tr.start_workers()
+    for _ in range(2):
+        tr.iterate()
+    tr.save()
+    tr.lock.close()
+    # a brain from before 0.8.8 (52 inputs) and the side thrusters (2 outputs), saved compressed as old versions did
+    old = os.path.join(root, "old")
+    os.makedirs(os.path.join(old, "checkpoints"))
+    agent = Agent(sim.OBS_DIM - trainer.NEW_INPUTS, sim.ACT_DIM - 1, (16, 16), seed=9)
+    agent.opt.t = 7
+    for m in agent.opt.m + agent.opt.v:
+        m[...] = np.random.default_rng(1).random(m.shape)
+    np.savez(os.path.join(old, "state.npz"), **agent.state())
+    agent.export_policy(os.path.join(old, "policy.npz"), {"timesteps": 1234})
+    with np.load(os.path.join(old, "policy.npz")) as f:
+        pol = dict(f)
+    np.savez_compressed(os.path.join(old, "policy.npz"), **pol)
+    np.savez_compressed(os.path.join(old, "checkpoints", "ckpt_0000100000.npz"), **pol)
+    trainer.save_shape(old, (16, 16))
+    shutil.copytree(old, os.path.join(root, "old_upgraded"))
+    assert trainer.check_brain(os.path.join(root, "old_upgraded"))
+
+
 def main():
     args = sys.argv[1:]
     n_flights = 3000
@@ -211,6 +287,8 @@ def main():
     save("routes.json", record_routes(out))
     save("summary.json", record_summary(n_flights))
     save("level_stats.json", record_level_stats(4000))
+    record_learning(out)
+    record_brains(out)
     setup(SETUPS[0])
     print("fixtures written to", os.path.abspath(out))
 

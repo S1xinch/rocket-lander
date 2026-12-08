@@ -42,49 +42,8 @@ fn f(v: &Value) -> f64 {
 fn pair(v: &Value) -> (f64, f64) {
     (f(&v[0]), f(&v[1]))
 }
-fn rect(v: &Value) -> [f64; 4] {
-    [f(&v[0]), f(&v[1]), f(&v[2]), f(&v[3])]
-}
-
 fn level(v: &Value, cfg: &Cfg) -> Level {
-    let mut lv = Level::new(cfg);
-    lv.pad_x = f(&v["pad_x"]);
-    lv.pad_top = f(&v["pad_top"]);
-    lv.pad_w = f(&v["pad_w"]);
-    lv.pad_vx = f(&v["pad_vx"]);
-    lv.pad_range = pair(&v["pad_range"]);
-    lv.obstacles = v["obstacles"].as_array().unwrap().iter().map(rect).collect();
-    lv.wind = f(&v["wind"]);
-    lv.wind_amp = f(&v["wind_amp"]);
-    lv.wind_period = f(&v["wind_period"]);
-    lv.wind_phase = f(&v["wind_phase"]);
-    lv.gust = f(&v["gust"]);
-    lv.gravity = f(&v["gravity"]);
-    lv.fuel = f(&v["fuel"]);
-    lv.bob_amp = f(&v["bob_amp"]);
-    lv.bob_period = f(&v["bob_period"]);
-    lv.bob_phase = f(&v["bob_phase"]);
-    lv.pad_dy = f(&v["pad_dy"]);
-    lv.spawn = pair(&v["spawn"]);
-    lv.spawn_v = pair(&v["spawn_v"]);
-    lv.spawn_angle = f(&v["spawn_angle"]);
-    lv.checkpoint = v["checkpoint"].as_array().map(|_| pair(&v["checkpoint"]));
-    lv.moon = v["moon"].as_array().map(|_| rect(&v["moon"]));
-    lv.time_mult = f(&v["time_mult"]);
-    lv.fail_at = f(&v["fail_at"]);
-    lv.fail_for = f(&v["fail_for"]);
-    lv.fail_part = v["fail_part"].as_i64().unwrap();
-    lv.thrust = f(&v["thrust"]);
-    lv.leak = f(&v["leak"]);
-    lv.spawn_w = f(&v["spawn_w"]);
-    lv.tumble = v["tumble"].as_bool().unwrap();
-    lv.switch_at = f(&v["switch_at"]);
-    lv.switch_kind = v["switch_kind"].as_i64().unwrap();
-    lv.switch_x = f(&v["switch_x"]);
-    lv.switch_y = f(&v["switch_y"]);
-    lv.twist = v["twist"].as_str().unwrap().to_string();
-    lv.name = v["name"].as_str().unwrap().to_string();
-    lv
+    Level::from_json(v, cfg).unwrap()
 }
 
 fn setups() -> Vec<Cfg> {

@@ -207,6 +207,76 @@ impl Level {
         }
     }
 
+    /// Level(**d) from a dataclasses.asdict dict (the Sandbox scenario in training options, test fixtures).
+    /// Missing fields keep their defaults, as in Python.
+    pub fn from_json(v: &serde_json::Value, cfg: &Cfg) -> Result<Level, String> {
+        let mut lv = Level::new(cfg);
+        let obj = v.as_object().ok_or("a level must be a JSON object")?;
+        let num = |x: &serde_json::Value, k: &str| x.as_f64().ok_or(format!("{k} must be a number"));
+        let pair = |x: &serde_json::Value, k: &str| -> Result<(f64, f64), String> {
+            match x.as_array().map(|a| a.as_slice()) {
+                Some([a, b]) => Ok((num(a, k)?, num(b, k)?)),
+                _ => Err(format!("{k} must be a pair")),
+            }
+        };
+        let rect = |x: &serde_json::Value, k: &str| -> Result<Rect, String> {
+            match x.as_array().map(|a| a.as_slice()) {
+                Some([a, b, c, d]) => Ok([num(a, k)?, num(b, k)?, num(c, k)?, num(d, k)?]),
+                _ => Err(format!("{k} must hold 4 numbers")),
+            }
+        };
+        for (k, x) in obj {
+            let f = || num(x, k);
+            match k.as_str() {
+                "pad_x" => lv.pad_x = f()?,
+                "pad_top" => lv.pad_top = f()?,
+                "pad_w" => lv.pad_w = f()?,
+                "pad_vx" => lv.pad_vx = f()?,
+                "pad_range" => lv.pad_range = pair(x, k)?,
+                "obstacles" => {
+                    lv.obstacles = x
+                        .as_array()
+                        .ok_or("obstacles must be a list")?
+                        .iter()
+                        .map(|r| rect(r, k))
+                        .collect::<Result<_, _>>()?
+                }
+                "wind" => lv.wind = f()?,
+                "wind_amp" => lv.wind_amp = f()?,
+                "wind_period" => lv.wind_period = f()?,
+                "wind_phase" => lv.wind_phase = f()?,
+                "gust" => lv.gust = f()?,
+                "gravity" => lv.gravity = f()?,
+                "fuel" => lv.fuel = f()?,
+                "bob_amp" => lv.bob_amp = f()?,
+                "bob_period" => lv.bob_period = f()?,
+                "bob_phase" => lv.bob_phase = f()?,
+                "pad_dy" => lv.pad_dy = f()?,
+                "spawn" => lv.spawn = pair(x, k)?,
+                "spawn_v" => lv.spawn_v = pair(x, k)?,
+                "spawn_angle" => lv.spawn_angle = f()?,
+                "checkpoint" => lv.checkpoint = if x.is_null() { None } else { Some(pair(x, k)?) },
+                "moon" => lv.moon = if x.is_null() { None } else { Some(rect(x, k)?) },
+                "time_mult" => lv.time_mult = f()?,
+                "fail_at" => lv.fail_at = f()?,
+                "fail_for" => lv.fail_for = f()?,
+                "fail_part" => lv.fail_part = f()? as i64,
+                "thrust" => lv.thrust = f()?,
+                "leak" => lv.leak = f()?,
+                "spawn_w" => lv.spawn_w = f()?,
+                "tumble" => lv.tumble = x.as_bool().ok_or("tumble must be true or false")?,
+                "switch_at" => lv.switch_at = f()?,
+                "switch_kind" => lv.switch_kind = f()? as i64,
+                "switch_x" => lv.switch_x = f()?,
+                "switch_y" => lv.switch_y = f()?,
+                "twist" => lv.twist = x.as_str().unwrap_or_default().to_string(),
+                "name" => lv.name = x.as_str().unwrap_or_default().to_string(),
+                _ => return Err(format!("unknown level field {k}")), // Level(**d) raises on these too
+            }
+        }
+        Ok(lv)
+    }
+
     pub fn pad_rect(&self) -> Rect {
         let top = self.pad_top + self.pad_dy;
         [self.pad_x - self.pad_w / 2.0, top - PAD_THICK, self.pad_x + self.pad_w / 2.0, top]
@@ -301,10 +371,15 @@ pub struct Rocket {
 
 impl Rocket {
     pub fn new(level: Level, cfg: Cfg) -> Self {
+        Self::with_route(level, cfg, RouteMap::new(&cfg))
+    }
+
+    /// A rocket that reuses a route map (and its cache) from an earlier rocket in the same layout.
+    pub fn with_route(level: Level, cfg: Cfg, route: RouteMap) -> Self {
         let mut r = Rocket {
             cfg,
             level,
-            route: RouteMap::new(&cfg),
+            route,
             x: 0.0,
             y: 0.0,
             vx: 0.0,

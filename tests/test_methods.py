@@ -141,3 +141,19 @@ def test_guard_puts_back_a_brain_a_method_wrecked(tmp_path):
     tr.guard()                                    # 30%: wrecked, so the 75% brain comes back
     assert np.array_equal(tr.agent.actor.params[0], good) and not np.array_equal(good, kept[0])
     assert tr.sac.hold > 0                        # and SAC holds it again while it relearns
+
+
+def test_guard_stops_putting_back_a_brain_that_only_had_a_lucky_test(tmp_path):
+    tr = trainer.Trainer(str(tmp_path), n_workers=1, seed=1, log=lambda *_: None)
+    scores = iter([0.55] + [0.0] * (trainer.GIVE_UP + 1))
+    tr.exam = lambda: next(scores)
+    tr.guard()                                    # a fluke 55%: remembered as the last good brain
+    lucky = tr.agent.actor.params[0].copy()
+    for _ in range(trainer.GIVE_UP):
+        tr.agent.actor.params[0] += 1.0
+        tr.guard()                                # 0%: put back
+        assert np.array_equal(tr.agent.actor.params[0], lucky)
+    tr.agent.actor.params[0] += 1.0
+    new = tr.agent.actor.params[0].copy()
+    tr.guard()                                    # put back GIVE_UP times in a row: keep the new brain
+    assert np.array_equal(tr.agent.actor.params[0], new) and tr.good[1] == 0.0 and tr.put_backs == 0

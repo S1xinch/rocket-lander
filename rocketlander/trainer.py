@@ -50,6 +50,7 @@ CKPT_EVERY = 100_000
 EXAM_ROCKETS = 128        # the guard's test flight: this many rockets, one flight each, on the same layouts every time
 WORSE = 0.25              # an exam score this far below the last good brain's means the brain got damaged
 SLIP = 0.1                # within this of the last good score, the brain becomes the new last good one
+GIVE_UP = 3               # after this many put-backs in a row the last good score was likely a fluke: keep the new brain
 MLX_TRIAL_CPU_ROUND = 2   # on a Mac, learning round 2 runs on the CPU and round 3 on the GPU, to compare speeds
 FOCUS_SHARE = 0.8         # drilling one level: the rest of the flights keep the other levels from being forgotten
 WEAK_FLOOR = 0.05         # a mastered level still gets a little practice
@@ -245,6 +246,7 @@ class Trainer:
         self.local_envs = None
         self.sps = 0.0
         self.good = None          # (weights, exam score, level) of the last brain that passed the guard's exam
+        self.put_backs = 0        # put-backs in a row since the last good brain was set
 
     # ---- persistence
     def load(self):
@@ -404,7 +406,14 @@ class Trainer:
         """Put back the last good brain if this one flies much worse on the exam; else maybe make it the last good one.
         Switching to a method whose fresh parts (SAC's critics) don't know the brain yet could wreck it."""
         score, level, good = self.exam(), self.progress["level"], self.good
-        if good and level == good[2] and score < good[1] - WORSE:
+        if good and level == good[2] and score < good[1] - WORSE and self.put_backs >= GIVE_UP:
+            # a lucky test flight can make one brain look far better than anything PPO makes after it,
+            # which would freeze training on it; after a few put-backs in a row, trust the new brain instead
+            self.log(f"The last good brain's {good[1]:.0%} looks like a lucky test flight (put back {self.put_backs}"
+                     f" times in a row), so training carries on from the new brain ({score:.0%}).")
+            self.good, self.put_backs = ([p.copy() for p in self.guard_params()], score, level), 0
+        elif good and level == good[2] and score < good[1] - WORSE:
+            self.put_backs += 1
             for p, q in zip(self.guard_params(), good[0]):
                 p[...] = q
             if self.sac:
@@ -412,7 +421,7 @@ class Trainer:
             self.log(f"{METHODS[self.method]} was making the brain worse ({score:.0%} landed on the test flight, down"
                      f" from {good[1]:.0%}), so the last good brain was put back.")
         elif not good or level != good[2] or score >= good[1] - SLIP:
-            self.good = ([p.copy() for p in self.guard_params()], score, level)
+            self.good, self.put_backs = ([p.copy() for p in self.guard_params()], score, level), 0
 
     def learn_ppo(self, batch):
         p = self.progress

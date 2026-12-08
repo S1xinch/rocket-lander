@@ -17,9 +17,9 @@ pub struct Learner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    pipes: [wgpu::ComputePipeline; 5], // gemm, colsum, gather, ppo_loss, grad_norm + adam below
-    adam: wgpu::ComputePipeline,
+    pipes: [wgpu::ComputePipeline; 7], // one per Pipe, in its order
     error: Arc<Mutex<Option<String>>>,
+    arena: Mutex<Option<wgpu::Buffer>>, // kept from round to round; replaced only when it is too small
     pub name: String,
 }
 
@@ -31,6 +31,7 @@ enum Pipe {
     Loss,
     Norm,
     Adam,
+    Pop,
 }
 
 /// One dispatch: which kernel, its uniform slot, and how many workgroups.
@@ -78,7 +79,7 @@ impl Rec {
         let flags = ta as u32 | (tb as u32) << 1 | epi << 2;
         let u = [m, n, k, 0, a, b, c, aux].map(|v| v as u32);
         let u = [u[0], u[1], u[2], flags, u[4], u[5], u[6], u[7]];
-        self.push(Pipe::Gemm, &u, [1.0, beta, 0.0, 0.0], (n.div_ceil(16) as u32, m.div_ceil(16) as u32));
+        self.push(Pipe::Gemm, &u, [1.0, beta, 0.0, 0.0], (n.div_ceil(64) as u32, m.div_ceil(64) as u32));
     }
 
     fn colsum(&mut self, rows: usize, cols: usize, stride: usize, src: usize, dst: usize, beta: f32) {
@@ -242,10 +243,9 @@ impl Learner {
                 cache: None,
             })
         };
-        let pipes = ["gemm", "colsum", "gather", "ppo_loss", "grad_norm"].map(pipe);
-        let adam = pipe("adam");
+        let pipes = ["gemm", "colsum", "gather", "ppo_loss", "grad_norm", "adam", "pop_layer"].map(pipe);
         let name = format!("{} ({:?})", info.name, info.backend);
-        let learner = Learner { device, queue, layout, pipes, adam, error, name };
+        let learner = Learner { device, queue, layout, pipes, error, arena: Mutex::new(None), name };
         learner.check()?;
         Ok(learner)
     }
@@ -258,10 +258,7 @@ impl Learner {
     }
 
     fn pipeline(&self, p: Pipe) -> &wgpu::ComputePipeline {
-        match p {
-            Pipe::Adam => &self.adam,
-            p => &self.pipes[p as usize],
-        }
+        &self.pipes[p as usize]
     }
 
     fn submit(&self, arena: &wgpu::Buffer, rec: &Rec) -> Result<(), String> {
@@ -361,13 +358,18 @@ impl Learner {
         let widest = *actor.sizes.iter().chain(&critic.sizes).max().unwrap();
         let (g1, g2) = (ar.take(mb * widest), ar.take(mb * widest));
 
-        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arena"),
-            size: (ar.0 * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let put = |at: usize, data: &[f32]| self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(data));
+        let size = (ar.0 * 4) as u64;
+        let mut kept = self.arena.lock().unwrap();
+        if kept.as_ref().is_none_or(|b| b.size() < size) {
+            *kept = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("arena"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        let arena = kept.as_ref().unwrap();
+        let put = |at: usize, data: &[f32]| self.queue.write_buffer(arena, (at * 4) as u64, &f32_bytes(data));
         let flat = |ts: &[Tensor]| ts.iter().flat_map(|t| t.data.iter().copied()).collect::<Vec<f32>>();
         put(p, &flat(&agent.params));
         put(m, &flat(&agent.opt.m));
@@ -464,8 +466,8 @@ impl Learner {
                 u.extend(consts);
                 r.push(Pipe::Adam, &u, [opt.lr as f32, bc1, bc2, 0.0], groups_1d(total));
             }
-            self.submit(&arena, &r)?;
-            let sums = self.read(&arena, stats_at, n_mb * STATS)?;
+            self.submit(arena, &r)?;
+            let sums = self.read(arena, stats_at, n_mb * STATS)?;
             let mut kl = 0.0;
             for (k, s) in sums.chunks(STATS).enumerate() {
                 let b = perm.chunks(mb).nth(k).unwrap().len() as f64;
@@ -484,9 +486,9 @@ impl Learner {
                 break; // moved far enough; stop before overshooting (Agent::update without target_kl)
             }
         }
-        let back = self.read(&arena, p, total)?;
-        let back_m = self.read(&arena, m, total)?;
-        let back_v = self.read(&arena, v, total)?;
+        // weights, gradients and Adam state sit next to each other: one read brings them all back
+        let all = self.read(arena, p, v + total - p)?;
+        let (back, back_m, back_v) = (&all[..total], &all[m - p..m - p + total], &all[v - p..]);
         let mut at = 0;
         for ((pt, mt), vt) in agent.params.iter_mut().zip(&mut agent.opt.m).zip(&mut agent.opt.v) {
             let k = pt.data.len();
@@ -499,6 +501,135 @@ impl Learner {
         let last_p = agent.params.len() - 1;
         agent.params[last_p].data.iter_mut().for_each(|x| *x = x.clamp(-2.5, 0.5));
         Ok(last)
+    }
+}
+
+/// The actor and critic for flying: every worker's rockets go through in one batch per step.
+pub struct Policy<'a> {
+    gpu: &'a Learner,
+    arena: wgpu::Buffer,
+    rec: Rec,
+    obs: usize,
+    mu: usize,
+    v: usize,
+    rows: usize,
+    act: usize,
+}
+
+impl Learner {
+    pub fn policy(&self, actor: &[Tensor], critic: &[Tensor], rows: usize) -> Result<Policy<'_>, String> {
+        let mut ar = Arena::default();
+        let total: usize = actor.iter().chain(critic).map(|t| t.data.len()).sum();
+        let p = ar.take(total);
+        let mut at = 0;
+        let a_net = Net::new(actor, p, 0, &mut at);
+        let c_net = Net::new(critic, p, 0, &mut at);
+        let obs = ar.take(rows * a_net.sizes[0]);
+        let hidden = |net: &Net, ar: &mut Arena| -> Vec<usize> {
+            net.sizes[1..net.sizes.len() - 1].iter().map(|s| ar.take(rows * s)).collect()
+        };
+        let (a_h, c_h) = (hidden(&a_net, &mut ar), hidden(&c_net, &mut ar));
+        let act = *a_net.sizes.last().unwrap();
+        let (mu, v) = (ar.take(rows * act), ar.take(rows)); // next to each other: one read brings both back
+        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("policy"),
+            size: (ar.0 * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let flat: Vec<f32> = actor.iter().chain(critic).flat_map(|t| t.data.iter().copied()).collect();
+        self.queue.write_buffer(&arena, (p * 4) as u64, &f32_bytes(&flat));
+        let mut rec = Rec { ops: vec![], uni: vec![] };
+        let chain = |first: usize, mid: Vec<usize>, last: usize| [vec![first], mid, vec![last]].concat();
+        a_net.forward(&mut rec, rows, &chain(obs, a_h, mu));
+        c_net.forward(&mut rec, rows, &chain(obs, c_h, v));
+        self.check()?;
+        Ok(Policy { gpu: self, arena, rec, obs, mu, v, rows, act })
+    }
+}
+
+impl Policy<'_> {
+    /// Mean controls ([rows, act]) and values for every rocket's sensors ([rows, obs]).
+    pub fn forward(&self, obs: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        self.gpu.queue.write_buffer(&self.arena, (self.obs * 4) as u64, &f32_bytes(obs));
+        self.gpu.submit(&self.arena, &self.rec)?;
+        let both = self.gpu.read(&self.arena, self.mu, self.v + self.rows - self.mu)?;
+        let mu = both[..self.rows * self.act].to_vec();
+        Ok((mu, both[self.v - self.mu..].to_vec()))
+    }
+}
+
+/// Evolution's rockets, each flying its own nudged copy of the actor: rocket j < half flies p + sigma e[j],
+/// half <= j < 2 half flies p - sigma e[j - half], the rest fly p itself (es.rs Es::train's layout). The
+/// copies are never built: the kernel adds the nudge as it reads each weight.
+pub struct Population<'a> {
+    gpu: &'a Learner,
+    arena: wgpu::Buffer,
+    rec: Rec,
+    obs: usize,
+    out: usize,
+    n: usize,
+    act: usize,
+}
+
+impl Learner {
+    /// `eps[i]` is [half, ..shape of params[i]], as Es::train draws it.
+    pub fn population(
+        &self,
+        params: &[Tensor],
+        eps: &[Vec<f32>],
+        half: usize,
+        n: usize,
+        sigma: f32,
+    ) -> Result<Population<'_>, String> {
+        let mut ar = Arena::default();
+        let p: Vec<usize> = params.iter().map(|t| ar.take(t.data.len())).collect();
+        let e: Vec<usize> = eps.iter().map(|v| ar.take(v.len().max(1))).collect();
+        let sizes: Vec<usize> =
+            std::iter::once(params[0].shape[0]).chain(params.chunks(2).map(|w| w[0].shape[1])).collect();
+        let acts: Vec<usize> = sizes.iter().map(|s| ar.take(n * s)).collect();
+        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("population"),
+            size: (ar.0 * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        for (t, &at) in params.iter().zip(&p) {
+            self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(&t.data));
+        }
+        for (v, &at) in eps.iter().zip(&e) {
+            self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(v));
+        }
+        let mut rec = Rec { ops: vec![], uni: vec![] };
+        let layers = params.len() / 2;
+        for i in 0..layers {
+            let (din, dout) = (sizes[i], sizes[i + 1]);
+            let u = [
+                n,
+                din,
+                dout,
+                acts[i],
+                acts[i + 1],
+                p[2 * i],
+                e[2 * i],
+                p[2 * i + 1],
+                e[2 * i + 1],
+                half,
+                (i < layers - 1) as usize,
+            ];
+            rec.push(Pipe::Pop, &u.map(|x| x as u32), [sigma, 0.0, 0.0, 0.0], groups_1d(n * dout));
+        }
+        self.check()?;
+        Ok(Population { gpu: self, arena, rec, obs: acts[0], out: acts[layers], n, act: sizes[layers] })
+    }
+}
+
+impl Population<'_> {
+    /// Every rocket's mean controls ([n, act]) for their sensors ([n, obs]).
+    pub fn act(&self, obs: &[f32]) -> Result<Vec<f32>, String> {
+        self.gpu.queue.write_buffer(&self.arena, (self.obs * 4) as u64, &f32_bytes(obs));
+        self.gpu.submit(&self.arena, &self.rec)?;
+        self.gpu.read(&self.arena, self.out, self.n * self.act)
     }
 }
 

@@ -102,14 +102,20 @@ impl Agent {
     /// Controls with exploring noise, their log-probability, and the critic's value.
     pub fn act(&self, obs: &Tensor, rng: &mut Rng) -> (Tensor, Vec<f32>, Vec<f32>) {
         let (mu, _) = forward(self.actor(), obs);
+        let (a, logp) = self.sample(&mu, rng);
+        (a, logp, self.value(obs))
+    }
+
+    /// Controls with exploring noise around the mean controls `mu`, and their log-probability.
+    pub fn sample(&self, mu: &Tensor, rng: &mut Rng) -> (Tensor, Vec<f32>) {
         let std: Vec<f32> = self.log_std().iter().map(|l| l.exp()).collect();
         let n = std.len();
         let mut a = mu.clone();
         for (i, v) in a.data.iter_mut().enumerate() {
             *v += std[i % n] * rng.normal() as f32;
         }
-        let logp = self.log_prob(&a, &mu);
-        (a, logp, self.value(obs))
+        let logp = self.log_prob(&a, mu);
+        (a, logp)
     }
 
     #[allow(clippy::too_many_arguments)]

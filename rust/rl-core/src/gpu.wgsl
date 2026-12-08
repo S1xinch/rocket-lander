@@ -22,8 +22,10 @@ fn tanh_(x: f32) -> f32 {
 // ---- C[m, n] = alpha * op(A) op(B) + beta * C, then an optional epilogue
 // u: 0 m, 1 n, 2 k, 3 flags (1 = A transposed, 2 = B transposed, 4..: epilogue 0 none, 1 bias + tanh, 2 bias,
 //    3 times (1 - aux^2)), 4 a, 5 b, 6 c, 7 aux; f: 0 alpha, 1 beta
-var<workgroup> TA: array<f32, 256>;
-var<workgroup> TB: array<f32, 256>;
+// Each workgroup makes a 64 x 64 block of C; each thread a 4 x 4 piece of it, from 16-wide slices of A and B
+// staged in workgroup memory.
+var<workgroup> SA: array<f32, 1024>; // [64 rows][16]
+var<workgroup> SB: array<f32, 1024>; // [16][64 cols]
 
 fn a_at(i: u32, l: u32) -> f32 {
     if ((U(3) & 1u) != 0u) {
@@ -44,46 +46,69 @@ fn gemm(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     let m = U(0);
     let n = U(1);
     let k = U(2);
-    let i = wid.y * 16u + lid.y;
-    let j = wid.x * 16u + lid.x;
-    var acc = 0.0;
+    let tid = lid.y * 16u + lid.x;
+    let row0 = wid.y * 64u;
+    let col0 = wid.x * 64u;
+    var acc: array<f32, 16>;
     for (var t = 0u; t < k; t += 16u) {
-        var av = 0.0;
-        if (i < m && t + lid.x < k) {
-            av = a_at(i, t + lid.x);
+        for (var q = 0u; q < 4u; q++) {
+            let e = tid + q * 256u;
+            let ar = row0 + e / 16u;
+            let ac = t + e % 16u;
+            var av = 0.0;
+            if (ar < m && ac < k) {
+                av = a_at(ar, ac);
+            }
+            SA[e] = av;
+            let bk = t + e / 64u;
+            let bc = col0 + e % 64u;
+            var bv = 0.0;
+            if (bk < k && bc < n) {
+                bv = b_at(bk, bc);
+            }
+            SB[e] = bv;
         }
-        var bv = 0.0;
-        if (t + lid.y < k && j < n) {
-            bv = b_at(t + lid.y, j);
-        }
-        TA[lid.y * 16u + lid.x] = av;
-        TB[lid.y * 16u + lid.x] = bv;
         workgroupBarrier();
-        for (var q = 0u; q < 16u; q++) {
-            acc += TA[lid.y * 16u + q] * TB[q * 16u + lid.x];
+        for (var kk = 0u; kk < 16u; kk++) {
+            var av: array<f32, 4>;
+            var bv: array<f32, 4>;
+            for (var i = 0u; i < 4u; i++) {
+                av[i] = SA[(lid.y * 4u + i) * 16u + kk];
+                bv[i] = SB[kk * 64u + lid.x * 4u + i];
+            }
+            for (var i = 0u; i < 4u; i++) {
+                for (var j = 0u; j < 4u; j++) {
+                    acc[i * 4u + j] += av[i] * bv[j];
+                }
+            }
         }
         workgroupBarrier();
-    }
-    if (i >= m || j >= n) {
-        return;
-    }
-    let at = U(6) + i * n + j;
-    var v = p.f.x * acc;
-    if (p.f.y != 0.0) {
-        v += p.f.y * X[at];
     }
     let epi = U(3) >> 2u;
-    if (epi == 1u || epi == 2u) {
-        v += X[U(7) + j];
+    for (var i = 0u; i < 4u; i++) {
+        let r = row0 + lid.y * 4u + i;
+        for (var j = 0u; j < 4u; j++) {
+            let c = col0 + lid.x * 4u + j;
+            if (r < m && c < n) {
+                let at = U(6) + r * n + c;
+                var v = p.f.x * acc[i * 4u + j];
+                if (p.f.y != 0.0) {
+                    v += p.f.y * X[at];
+                }
+                if (epi == 1u || epi == 2u) {
+                    v += X[U(7) + c];
+                }
+                if (epi == 1u) {
+                    v = tanh_(v);
+                }
+                if (epi == 3u) {
+                    let a = X[U(7) + r * n + c];
+                    v *= 1.0 - a * a;
+                }
+                X[at] = v;
+            }
+        }
     }
-    if (epi == 1u) {
-        v = tanh_(v);
-    }
-    if (epi == 3u) {
-        let a = X[U(7) + i * n + j];
-        v *= 1.0 - a * a;
-    }
-    X[at] = v;
 }
 
 // ---- out[c] = beta * out[c] + sum over rows of src[r * stride + c]
@@ -237,4 +262,36 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     X[U(2) + i] = m;
     X[U(3) + i] = v;
     X[U(0) + i] -= p.f.x * (m / p.f.y) / (sqrt(v / p.f.z) + bitcast<f32>(U(8)));
+}
+
+// ---- one layer for Evolution's rockets, each with its own nudged weights (gpu.rs Population)
+// u: 0 rockets, 1 in, 2 out, 3 x, 4 y, 5 weights, 6 weight nudges [half][in * out], 7 biases, 8 bias nudges
+//    [half][out], 9 half, 10 tanh; f: 0 sigma
+@compute @workgroup_size(256)
+fn pop_layer(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let e = gid.x + gid.y * nw.x * 256u;
+    let din = U(1);
+    let dout = U(2);
+    if (e >= U(0) * dout) {
+        return;
+    }
+    let j = e / dout;
+    let o = e % dout;
+    let half = U(9);
+    var s = 0.0;
+    var kj = 0u;
+    if (j < 2u * half) {
+        kj = j % half;
+        s = select(-p.f.x, p.f.x, j < half);
+    }
+    var acc = X[U(7) + o] + s * X[U(8) + kj * dout + o];
+    let ew = U(6) + kj * din * dout;
+    for (var i = 0u; i < din; i++) {
+        let w = X[U(5) + i * dout + o] + s * X[ew + i * dout + o];
+        acc += X[U(3) + j * din + i] * w;
+    }
+    if (U(10) != 0u) {
+        acc = tanh_(acc);
+    }
+    X[U(4) + e] = acc;
 }

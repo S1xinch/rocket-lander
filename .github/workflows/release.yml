@@ -1,9 +1,10 @@
 name: Build Windows and Mac apps and release
 
-# Merging a version bump into main releases it: the "version" job sees a version with no tag yet, the builds
-# run, and "publish" makes the release (marked latest, tag on that commit) only once every build passed.
-# Publishing a release by hand still works the old way. A release made here doesn't start this workflow again
-# (GitHub doesn't run workflows for releases its own token makes), and either way a tag that exists is skipped.
+# Merging a version bump into main releases it: the "version" job sees a version (rust/app/Cargo.toml) with no tag
+# yet, the builds run, and "publish" makes the release (marked latest, tag on that commit) once every build passed.
+# The release files keep the names the Python versions used, so every older install updates itself to this one
+# (see tools/package_rust.sh). Publishing a release by hand still works. A release made here doesn't start this
+# workflow again (GitHub doesn't run workflows for releases its own token makes), and a tag that exists is skipped.
 on:
   push:
     branches: [main]
@@ -26,8 +27,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          V=$(python3 -c "import re; print(re.search(r'__version__ = \"(.+?)\"', open('rocketlander/__init__.py').read()).group(1))")
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/app/Cargo.toml | head -1)
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "release" ] && [ "${{ github.event.release.tag_name }}" != "v$V" ]; then
+            echo "Tag ${{ github.event.release.tag_name }} does not match the app's version $V"; exit 1
+          fi
           if [ "${{ github.event_name }}" = "push" ] && ! gh api "repos/${{ github.repository }}/git/ref/tags/v$V" >/dev/null 2>&1; then
             echo "release=true" >> "$GITHUB_OUTPUT"
             echo "New version $V on main: building and releasing it."
@@ -35,81 +39,32 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
 
-  windows-exe:
+  windows:
     needs: version
     if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p rocket-lander
+      - name: Check an update can swap the exe while the app runs
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
-
-      - name: Check tag matches app version
-        if: github.event_name == 'release'
-        shell: bash
-        run: |
-          APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
-          TAG="${{ github.event.release.tag_name }}"
-          TAG="${TAG#v}"
-          if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
-
-      - name: Self test
-        timeout-minutes: 5
-        run: |
-          python main.py --selftest
-          python main.py --train-check 40
-          python main.py --evolve-check 30
-
-      - name: Build one-file exe (only so 0.5.x installs can update; it moves itself to the folder app)
-        run: >
-          pyinstaller --noconfirm --onefile --windowed --name RocketLander
-          --workpath build/onefile
-          --icon assets/icon.ico
-          --add-data "assets;assets"
-          main.py
-
-      - name: Build folder app
-        run: >
-          pyinstaller --noconfirm --onedir --windowed --name RocketLander
-          --workpath build/onedir --distpath dist/folder
-          --icon assets/icon.ico
-          --add-data "assets;assets"
-          main.py
-
-      - name: Check the folder app starts
-        run: |
-          Start-Process -FilePath dist\folder\RocketLander\RocketLander.exe -ArgumentList '--gpu-info','info.txt' -Wait
-          Get-Content info.txt
-          if (-not (Select-String -Path info.txt -Pattern 'frozen: True')) { throw "The folder app did not start" }
-
-      - name: Check an update can swap files while the app runs
-        run: |
-          Start-Process -FilePath dist\folder\RocketLander\RocketLander.exe -ArgumentList '--swap-check','swap.txt' -Wait
+          Start-Process -FilePath rust\target\release\rocket-lander.exe -ArgumentList '--swap-check','swap.txt' -Wait
           Get-Content swap.txt
           if (-not (Select-String -Path swap.txt -Pattern 'swap ok')) { throw "Swapping files in a running app failed" }
-          Get-ChildItem dist\folder\RocketLander -Recurse -Filter *.rlold | Remove-Item
-
-      - name: Patch-update packs and full zip
-        run: |
-          python tools/make_update_packs.py dist/folder/RocketLander win RocketLander.exe "$(python -c 'import rocketlander; print(rocketlander.__version__)')" dist/update
-          Compress-Archive -Path dist\folder\RocketLander -DestinationPath dist\RocketLander-windows.zip
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Package (zips, update packs, one-file exe)
+        shell: bash
+        run: tools/package_rust.sh windows "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
         with:
-          name: RocketLander
+          name: RocketLander-windows
           path: |
             dist/RocketLander.exe
             dist/RocketLander-windows.zip
+            dist/RocketLander-GPU-windows.zip
             dist/update/*
-
       - name: Publish release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
@@ -117,69 +72,27 @@ jobs:
           files: |
             dist/RocketLander.exe
             dist/RocketLander-windows.zip
+            dist/RocketLander-GPU-windows.zip
             dist/update/*
 
-  mac-app:
+  mac:
     needs: version
     if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     runs-on: macos-latest   # Apple Silicon runner, so the app is for M1 and newer Macs
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pillow
-
-      - name: Check tag matches app version
-        if: github.event_name == 'release'
-        run: |
-          APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
-          TAG="${{ github.event.release.tag_name }}"
-          TAG="${TAG#v}"
-          if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
-
-      - name: Self test
-        timeout-minutes: 5
-        run: |
-          python main.py --selftest
-          python main.py --train-check 40
-          python main.py --evolve-check 30
-
-      - name: Time learning on the CPU and on the Apple GPU (MLX)
-        timeout-minutes: 5
-        run: python main.py --learn-bench | tee bench.txt
-
-      - name: Build app, dmg and update zip
-        run: |
-          pyinstaller --windowed --name RocketLander --icon assets/icon.png \
-            --osx-bundle-identifier io.github.s1xinch.rocketlander \
-            --collect-all mlx \
-            --add-data "assets:assets" main.py
-          ditto -c -k --keepParent dist/RocketLander.app dist/RocketLander-mac.zip
-          mkdir dmg && cp -R dist/RocketLander.app dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname "Rocket Lander" -srcfolder dmg -ov -format UDZO dist/RocketLander.dmg
-
-      - name: Check the built app can use MLX too
-        timeout-minutes: 5
-        run: |
-          dist/RocketLander.app/Contents/MacOS/RocketLander --learn-bench | tee bench-app.txt
-          if grep -q "^mlx: yes" bench.txt && ! grep -q "^mlx: yes" bench-app.txt; then
-            echo "MLX works from source but not in the built app"; exit 1
-          fi
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p rocket-lander
+      - name: Package (.app, update zip, dmg)
+        run: tools/package_rust.sh mac "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
         with:
           name: RocketLander-mac
           path: |
             dist/RocketLander.dmg
             dist/RocketLander-mac.zip
-
       - name: Publish release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
@@ -188,80 +101,8 @@ jobs:
             dist/RocketLander.dmg
             dist/RocketLander-mac.zip
 
-  windows-gpu:
-    needs: version
-    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install (CuPy + only the NVIDIA libraries it uses)
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller cupy-cuda12x "cuda-toolkit[cublas,cudart,curand,nvrtc]==12.*"
-
-      - name: Check tag matches app version
-        if: github.event_name == 'release'
-        shell: bash
-        run: |
-          APP=$(python -c "import rocketlander; print(rocketlander.__version__)")
-          TAG="${{ github.event.release.tag_name }}"
-          TAG="${TAG#v}"
-          if [ "$APP" != "$TAG" ]; then echo "Tag $TAG does not match __version__ $APP"; exit 1; fi
-
-      - name: Self test (no GPU on the build machine, so this checks the CPU fallback)
-        timeout-minutes: 5
-        run: python main.py --selftest
-
-      - name: Build GPU edition
-        run: |
-          $extra = (python tools/gpu_collect_args.py) -split ' '
-          if ($extra -notcontains '--add-data') { throw "No NVIDIA files found to bundle" }
-          pyinstaller --noconfirm --onedir --windowed --name RocketLander-GPU --icon assets/icon.ico --add-data "assets;assets" @extra main.py
-
-      - name: Check the packaged app can load CuPy
-        run: |
-          Start-Process -FilePath dist\RocketLander-GPU\RocketLander-GPU.exe -ArgumentList '--gpu-info','gpuinfo.txt' -Wait
-          Get-Content gpuinfo.txt
-          if (-not (Select-String -Path gpuinfo.txt -Pattern 'import cupy ok')) { throw "CuPy did not load inside the packaged app" }
-          if (Select-String -Path gpuinfo.txt -Pattern 'library folders: 0$') { throw "NVIDIA libraries were not bundled" }
-          if (-not (Select-String -Path gpuinfo.txt -Pattern 'bundled: True')) { throw "CUDA headers were not found inside the packaged app" }
-          if (-not (Select-String -Path gpuinfo.txt -Pattern '-m probe finished')) { throw "The app can't run Python helper modules" }
-
-      - name: Check an update can swap files while the app runs
-        run: |
-          Start-Process -FilePath dist\RocketLander-GPU\RocketLander-GPU.exe -ArgumentList '--swap-check','swap.txt' -Wait
-          Get-Content swap.txt
-          if (-not (Select-String -Path swap.txt -Pattern 'swap ok')) { throw "Swapping files in a running app failed" }
-          Get-ChildItem dist\RocketLander-GPU -Recurse -Filter *.rlold | Remove-Item
-
-      - name: Patch-update packs and full zip
-        run: |
-          python tools/make_update_packs.py dist/RocketLander-GPU gpu RocketLander-GPU.exe "$(python -c 'import rocketlander; print(rocketlander.__version__)')" dist/update
-          Compress-Archive -Path dist\RocketLander-GPU -DestinationPath dist\RocketLander-GPU-windows.zip
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: RocketLander-GPU-windows
-          path: |
-            dist/RocketLander-GPU-windows.zip
-            dist/update/*
-
-      - name: Publish release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/RocketLander-GPU-windows.zip
-            dist/update/*
-
   publish:
-    needs: [version, windows-exe, mac-app, windows-gpu]
+    needs: [version, windows, mac]
     if: github.event_name == 'push' && needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -278,6 +119,5 @@ jobs:
             exit 0
           fi
           find artifacts -type f | sort
-          # --latest by hand: GitHub doesn't pick four-part versions like 0.8.2.3 as latest on its own
           gh release create "v$V" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
             --title "v$V" --generate-notes --latest $(find artifacts -type f)

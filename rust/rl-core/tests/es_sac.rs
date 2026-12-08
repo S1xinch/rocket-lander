@@ -44,8 +44,8 @@ fn sac_learning_step_matches() {
     let setup = Setup { memory: 64, batch: 20, updates: 1, ..CPU_SETUP };
     let mut sac = Sac::new(&agent, Rng::new(0), setup, 2);
     let set = |agent: &mut Agent, sac: &mut Sac, tag: &str| {
-        for i in 0..6 {
-            agent.params[i] = t(&d, &format!("sac_{tag}_actor{i}"));
+        for (i, p) in agent.params.iter_mut().take(6).enumerate() {
+            *p = t(&d, &format!("sac_{tag}_actor{i}"));
         }
         for k in 0..4 {
             let net = if k < 2 { &mut sac.q[k] } else { &mut sac.q_slow[k - 2] };

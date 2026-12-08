@@ -169,10 +169,20 @@ pub type Lock = (); // a browser tab has one trainer
 
 /// OS file lock so two trainers can't overwrite the same brain. Freed automatically if the process dies.
 #[cfg(not(target_arch = "wasm32"))]
+/// None only when another program holds it. Windows can only lock a file opened for reading or writing (an
+/// append-only handle fails with "access denied", which looked like another trainer), so open it read-write.
 pub fn take_lock(dir: &Path) -> Option<Lock> {
-    let f = std::fs::File::options().create(true).append(true).open(dir.join("training.lock")).ok()?;
-    f.try_lock().ok()?;
-    Some(f)
+    let f = std::fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("training.lock"))
+        .ok()?;
+    match f.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        _ => Some(f), // locked, or a file system that can't lock: train anyway
+    }
 }
 #[cfg(target_arch = "wasm32")]
 pub fn take_lock(_: &Path) -> Option<Lock> {
@@ -182,4 +192,19 @@ pub fn take_lock(_: &Path) -> Option<Lock> {
 /// JSON written next to the file and swapped in, like backend.save_json.
 pub fn save_json(path: &Path, v: &serde_json::Value) -> std::io::Result<()> {
     files::write_atomic(path, v.to_string().as_bytes())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    #[test]
+    fn only_one_trainer_gets_the_lock() {
+        let dir = std::env::temp_dir().join(format!("rl-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::take_lock(&dir);
+        assert!(first.is_some(), "a free brain must lock");
+        assert!(super::take_lock(&dir).is_none(), "a second trainer must be refused");
+        drop(first);
+        assert!(super::take_lock(&dir).is_some(), "freed when the first one stops");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

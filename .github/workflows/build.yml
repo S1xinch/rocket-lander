@@ -1,0 +1,214 @@
+name: Build, test and release
+
+# One workflow for everything. Every pull request and every push to main runs the tests and lint, builds the Windows
+# and Mac apps and the web page, and keeps test builds (download them from the run's summary page for 14 days).
+# Merging a version bump into main is the go for a release: the "version" job sees a version (rust/app/Cargo.toml)
+# with no tag yet, and "publish" makes the release (marked latest, tag on that commit) once every job passed.
+# The release files keep the names the Python versions used, so every older install updates itself (see
+# tools/package_rust.sh). Publishing a release by hand still works: its files are built and attached to it. A release
+# made here doesn't start this workflow again (GitHub doesn't run workflows for releases its own token makes), and a
+# tag that exists is skipped. The web page goes to GitHub Pages from main only. Changes to Markdown files alone skip
+# the whole run. Run it by hand (Actions > Run workflow) on main to publish the web page now.
+on:
+  pull_request:
+    paths-ignore: ["**.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # a newer push to a pull request replaces its older run; runs on main always finish (they may be releasing)
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+      stamp: ${{ steps.v.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/app/Cargo.toml | head -1)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          release=false
+          if [ "${{ github.event_name }}" = "release" ]; then
+            if [ "${{ github.event.release.tag_name }}" != "v$V" ]; then
+              echo "Tag ${{ github.event.release.tag_name }} does not match the app's version $V"; exit 1
+            fi
+            release=true
+          elif [ "${{ github.event_name }}" = "push" ] && ! gh api "repos/${{ github.repository }}/git/ref/tags/v$V" >/dev/null 2>&1; then
+            release=true
+            echo "New version $V on main: building and releasing it."
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          # test builds say 0.0.0, so the app on a tester's PC still offers them the next real release
+          if [ $release = true ]; then echo "stamp=$V" >> "$GITHUB_OUTPUT"; else echo "stamp=0.0.0" >> "$GITHUB_OUTPUT"; fi
+
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record what the Python simulator does
+        working-directory: .
+        run: |
+          pip install numpy
+          python tools/record_parity.py
+      - name: A software GPU (lavapipe) so the GPU learner's tests run
+        run: sudo apt-get update -q && sudo apt-get install -yq mesa-vulkan-drivers
+      - run: cargo fmt --all --check
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - name: Unit and parity tests
+        run: cargo test --release --workspace -- --nocapture
+      - name: The web app passes clippy too
+        run: cargo clippy --release -p rocket-lander --target wasm32-unknown-unknown -- -D warnings
+      - name: Speed
+        run: cargo run --release -p rl-core --bin rl-bench 2
+
+  app:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            kind: windows
+            test-build: dist/RocketLander-windows.zip
+            files: |
+              dist/RocketLander.exe
+              dist/RocketLander-windows.zip
+              dist/RocketLander-GPU-windows.zip
+              dist/update/*
+          - os: macos-latest # Apple Silicon runner, so the app is for M1 and newer Macs
+            kind: mac
+            test-build: dist/RocketLander.dmg
+            files: |
+              dist/RocketLander.dmg
+              dist/RocketLander-mac.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p rocket-lander
+      - name: Unit tests on this system (file locks and swaps behave differently on Windows)
+        working-directory: rust
+        run: cargo test --release -p rl-core --lib && cargo test --release -p rocket-lander
+      - name: The updater can swap the exe while the app runs
+        if: runner.os == 'Windows'
+        run: |
+          Start-Process -FilePath rust\target\release\rocket-lander.exe -ArgumentList '--swap-check','swap.txt' -Wait
+          Get-Content swap.txt
+          if (-not (Select-String -Path swap.txt -Pattern 'swap ok')) { throw "Swapping files in a running app failed" }
+      - name: Package
+        shell: bash
+        run: tools/package_rust.sh ${{ matrix.kind }} "${{ needs.version.outputs.stamp }}"
+      - name: Keep the test build (download it from the run's summary page)
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build-${{ runner.os }}
+          path: ${{ matrix.test-build }}
+          retention-days: 14
+      - name: Hand the release files to the publish job
+        if: needs.version.outputs.release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.kind }}
+          path: ${{ matrix.files }}
+          retention-days: 1
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: wb
+        name: The wasm-bindgen version in Cargo.lock
+        run: echo "v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2 # a prebuilt wasm-bindgen-cli, instead of compiling it every run
+        with:
+          tool: wasm-bindgen@${{ steps.wb.outputs.v }}
+      - run: ./web/build.sh
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: rust/web/dist
+
+  pages:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [tests, web]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  publish:
+    needs: [version, tests, app]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          find artifacts -type f | sort
+          if [ "${{ github.event_name }}" = "release" ]; then
+            gh release upload "v$V" --repo "${{ github.repository }}" --clobber $(find artifacts -type f)
+            exit 0
+          fi
+          if gh api "repos/${{ github.repository }}/git/ref/tags/v$V" >/dev/null 2>&1; then
+            echo "v$V was released some other way while this was building; leaving it alone."
+            exit 0
+          fi
+          gh release create "v$V" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "v$V" --generate-notes --latest $(find artifacts -type f)

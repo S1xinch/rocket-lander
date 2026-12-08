@@ -504,6 +504,61 @@ impl Learner {
     }
 }
 
+/// The actor and critic for flying: every worker's rockets go through in one batch per step.
+pub struct Policy<'a> {
+    gpu: &'a Learner,
+    arena: wgpu::Buffer,
+    rec: Rec,
+    obs: usize,
+    mu: usize,
+    v: usize,
+    rows: usize,
+    act: usize,
+}
+
+impl Learner {
+    pub fn policy(&self, actor: &[Tensor], critic: &[Tensor], rows: usize) -> Result<Policy<'_>, String> {
+        let mut ar = Arena::default();
+        let total: usize = actor.iter().chain(critic).map(|t| t.data.len()).sum();
+        let p = ar.take(total);
+        let mut at = 0;
+        let a_net = Net::new(actor, p, 0, &mut at);
+        let c_net = Net::new(critic, p, 0, &mut at);
+        let obs = ar.take(rows * a_net.sizes[0]);
+        let hidden = |net: &Net, ar: &mut Arena| -> Vec<usize> {
+            net.sizes[1..net.sizes.len() - 1].iter().map(|s| ar.take(rows * s)).collect()
+        };
+        let (a_h, c_h) = (hidden(&a_net, &mut ar), hidden(&c_net, &mut ar));
+        let act = *a_net.sizes.last().unwrap();
+        let (mu, v) = (ar.take(rows * act), ar.take(rows)); // next to each other: one read brings both back
+        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("policy"),
+            size: (ar.0 * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let flat: Vec<f32> = actor.iter().chain(critic).flat_map(|t| t.data.iter().copied()).collect();
+        self.queue.write_buffer(&arena, (p * 4) as u64, &f32_bytes(&flat));
+        let mut rec = Rec { ops: vec![], uni: vec![] };
+        let chain = |first: usize, mid: Vec<usize>, last: usize| [vec![first], mid, vec![last]].concat();
+        a_net.forward(&mut rec, rows, &chain(obs, a_h, mu));
+        c_net.forward(&mut rec, rows, &chain(obs, c_h, v));
+        self.check()?;
+        Ok(Policy { gpu: self, arena, rec, obs, mu, v, rows, act })
+    }
+}
+
+impl Policy<'_> {
+    /// Mean controls ([rows, act]) and values for every rocket's sensors ([rows, obs]).
+    pub fn forward(&self, obs: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        self.gpu.queue.write_buffer(&self.arena, (self.obs * 4) as u64, &f32_bytes(obs));
+        self.gpu.submit(&self.arena, &self.rec)?;
+        let both = self.gpu.read(&self.arena, self.mu, self.v + self.rows - self.mu)?;
+        let mu = both[..self.rows * self.act].to_vec();
+        Ok((mu, both[self.v - self.mu..].to_vec()))
+    }
+}
+
 /// Evolution's rockets, each flying its own nudged copy of the actor: rocket j < half flies p + sigma e[j],
 /// half <= j < 2 half flies p - sigma e[j - half], the rest fly p itself (es.rs Es::train's layout). The
 /// copies are never built: the kernel adds the nudge as it reads each weight.

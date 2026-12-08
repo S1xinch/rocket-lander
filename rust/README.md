@@ -48,3 +48,10 @@ python tools/learning_curve.py --summary curves/*.json
 The tests check the network maths, gradients (with and without the smoothness terms), Adam and GAE against
 Python within float32 rounding, and that an old Python brain upgrades to exactly the same files. Training runs
 can't match step for step (different random numbers), so learning speed is compared over 5 seeds.
+
+## Milestone 3: ES and SAC
+
+The other two learning methods from Settings, ported from `es.py` and `sac.py`: `rl-train --method es` or
+`--method sac`. All three train the same actor, so a brain can switch between them. SAC keeps its critics in
+`sac.npz` next to the brain, readable by both versions. The tests check one ES update and one full SAC learning
+step (critics, slow critics, actor with the take-over hold, noise level and temperature) against Python.

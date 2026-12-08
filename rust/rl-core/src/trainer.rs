@@ -432,7 +432,10 @@ impl Trainer {
         t.load()?;
         match t.opts.method {
             Method::Ppo => t.open_gpu(),
-            Method::Es => t.es = Some(Es::new(&t.agent, Rng::new(seed))),
+            Method::Es => {
+                t.es = Some(Es::new(&t.agent, Rng::new(seed)));
+                t.open_gpu();
+            }
             Method::Sac => {
                 let mut sac = Sac::new(&t.agent, Rng::new(seed), CPU_SETUP, seed);
                 let (path, steps) = (t.sac_path(), t.get("timesteps"));
@@ -598,8 +601,24 @@ impl Trainer {
                 let envs = &mut self.workers[0];
                 (envs.max_level, envs.rates) = (level, rates);
                 if let Some(es) = &mut self.es {
-                    let (n, eps, _) = es.train(&mut self.agent, envs);
-                    (n, eps)
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let gpu = self.gpu.as_ref().filter(|_| !(self.compare && self.cpu_learn.is_none()));
+                    #[cfg(target_arch = "wasm32")]
+                    let gpu: Option<&es::Gpu> = None;
+                    let (on_gpu, t) = (gpu.is_some(), Instant::now());
+                    match es.train(&mut self.agent, envs, gpu) {
+                        Ok((n, eps, _)) => {
+                            self.timed(on_gpu, t.elapsed().as_secs_f64());
+                            (n, eps)
+                        }
+                        Err(e) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            self.gpu_failed(&e);
+                            #[cfg(target_arch = "wasm32")]
+                            let _ = e;
+                            (0, vec![])
+                        }
+                    }
                 } else {
                     let (n, eps, _) = self.sac.as_mut().unwrap().train(&mut self.agent, envs);
                     (n, eps)
@@ -661,57 +680,67 @@ impl Trainer {
             0.0
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(gpu) = &self.gpu {
-            if self.compare && self.cpu_learn.is_none() {
-                let t = Instant::now();
-                let s = self.agent.update(batch, 6, 1024, None, &mut self.rng);
-                self.cpu_learn = Some(t.elapsed().as_secs_f64());
-                return s;
-            }
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| !(self.compare && self.cpu_learn.is_none())) {
             let t = Instant::now();
             match gpu.update(&mut self.agent, batch, 6, 1024, &mut self.rng) {
                 Ok(s) => {
-                    if let Some(cpu) = self.cpu_learn.filter(|_| self.compare) {
-                        self.compare = false;
-                        let g = t.elapsed().as_secs_f64();
-                        let (cpu_ms, gpu_ms) = (cpu * 1000.0, g * 1000.0);
-                        if g < cpu {
-                            (self.log)(format!(
-                                "Learning on the graphics card: {gpu_ms:.0} ms a round vs {cpu_ms:.0} ms \
-                                on the processor ({}).",
-                                gpu.name
-                            ));
-                        } else {
-                            (self.log)(format!(
-                                "The processor learns faster here ({cpu_ms:.0} ms a round vs {gpu_ms:.0} ms \
-                                on {}), so training stays on it.",
-                                gpu.name
-                            ));
-                            self.gpu = None;
-                        }
-                    }
+                    self.timed(true, t.elapsed().as_secs_f64());
                     return s;
                 }
-                Err(e) => {
-                    (self.log)(format!(
-                        "The graphics card stopped working for training ({e}), so it carries on on the \
-                        processor."
-                    ));
-                    self.gpu = None;
-                }
+                Err(e) => self.gpu_failed(&e),
             }
         }
-        self.agent.update(batch, 6, 1024, None, &mut self.rng)
+        let t = Instant::now();
+        let s = self.agent.update(batch, 6, 1024, None, &mut self.rng);
+        self.timed(false, t.elapsed().as_secs_f64());
+        s
     }
 
-    /// Settings' Training device: open the graphics card for PPO's learning step unless the CPU was picked.
+    /// Auto: the first round runs on the processor, the second on the graphics card; keep the faster.
+    fn timed(&mut self, on_gpu: bool, secs: f64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.compare {
+            let Some(cpu) = self.cpu_learn else {
+                self.cpu_learn = Some(secs);
+                return;
+            };
+            if !on_gpu {
+                return;
+            }
+            self.compare = false;
+            let name = self.gpu.as_ref().map_or(String::new(), |g| g.name.clone());
+            let (cpu_ms, gpu_ms, what) = (cpu * 1000.0, secs * 1000.0, self.opts.method.name());
+            if secs < cpu {
+                (self.log)(format!(
+                    "{what} runs on the graphics card: {gpu_ms:.0} ms a round vs {cpu_ms:.0} ms on the processor ({name})."
+                ));
+            } else {
+                (self.log)(format!(
+                    "The processor is faster for {what} here ({cpu_ms:.0} ms a round vs {gpu_ms:.0} ms on {name}), so \
+                    training stays on it."
+                ));
+                self.gpu = None;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (on_gpu, secs);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gpu_failed(&mut self, e: &str) {
+        (self.log)(format!("The graphics card stopped working for training ({e}), so it carries on on the processor."));
+        self.gpu = None;
+    }
+
+    /// Settings' Training device: open the graphics card (PPO's learning step, Evolution's flying) unless the CPU
+    /// was picked.
     fn open_gpu(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.opts.device != Device::Cpu {
             match crate::gpu::Learner::new(self.opts.device == Device::Gpu) {
                 Ok(g) => {
                     if self.opts.device == Device::Gpu {
-                        (self.log)(format!("Learning on the graphics card ({}).", g.name));
+                        (self.log)(format!("Training uses the graphics card ({}).", g.name));
                     }
                     self.compare = self.opts.device == Device::Auto;
                     self.gpu = Some(g);

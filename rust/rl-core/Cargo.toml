@@ -16,3 +16,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matrixmultiply = { version = "0.3.11", default-features = false, features = ["std", "threading"] }
+# PPO learning on the graphics card (gpu.rs); the same wgpu eframe draws with
+wgpu = "30"
+pollster = "1"

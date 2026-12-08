@@ -2226,11 +2226,13 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "matrixmultiply",
+ "pollster",
  "rand",
  "rand_pcg",
  "serde",
  "serde_json",
  "web-time",
+ "wgpu",
  "zip",
 ]
 

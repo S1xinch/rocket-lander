@@ -5,6 +5,8 @@ pub mod brain;
 pub mod creatures;
 pub mod es;
 pub mod files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu;
 pub mod levels;
 pub mod nn;
 pub mod npz;

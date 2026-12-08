@@ -48,3 +48,24 @@ python tools/learning_curve.py --summary curves/*.json
 The tests check the network maths, gradients (with and without the smoothness terms), Adam and GAE against
 Python within float32 rounding, and that an old Python brain upgrades to exactly the same files. Training runs
 can't match step for step (different random numbers), so learning speed is compared over 5 seeds.
+
+## Milestone 3: ES and SAC
+
+The other two learning methods from Settings, ported from `es.py` and `sac.py`: `rl-train --method es` or
+`--method sac`. All three train the same actor, so a brain can switch between them. SAC keeps its critics in
+`sac.npz` next to the brain, readable by both versions. The tests check one ES update and one full SAC learning
+step (critics, slow critics, actor with the take-over hold, noise level and temperature) against Python.
+
+## Milestone 4: the app
+
+`rust/` is now a workspace: `rl-core` (simulator and training) and `app` (the desktop app, eframe + wgpu). The
+app has the Train, Watch, Training Replay, Sandbox and Settings tabs, Paper Lab and Mission Control (Dark mode),
+the bundled Inter and JetBrains Mono fonts, and it reads and writes the same `settings.json` and brain folder as
+the Python app, so it carries on from where Python left off. Training runs on a background thread.
+
+```
+cargo run --release -p rocket-lander                       # the app
+cargo run --release -p rocket-lander -- --selftest shot_   # saves a screenshot of each tab and quits
+```
+
+Not ported yet: the Brain tab and Creatures (milestone 5), the updater and error log (milestone 7).

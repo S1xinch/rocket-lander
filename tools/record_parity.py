@@ -240,6 +240,59 @@ def record_learning(out):
     np.savez(os.path.join(out, "learn.npz"), **d)
 
 
+def record_es_sac(out):
+    """One ES update and one SAC learning step with fixed inputs (es_sac.npz)."""
+    from rocketlander import es as es_mod
+    from rocketlander.ppo import Agent
+    from rocketlander.sac import SAC
+    rng = np.random.default_rng(11)
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)
+    d = {}
+    # ES: the ranking and gradient lines of ES.train, applied to saved nudges and scores
+    agent = Agent(sim.OBS_DIM, sim.ACT_DIM, (32, 24), seed=4)
+    params, half, SIGMA, WD = agent.actor.params, 10, es_mod.SIGMA, es_mod.WEIGHT_DECAY
+    eps = [f32(half, *p.shape) for p in params]
+    r = (10 * f32(2 * half)).astype(np.float32)
+    ranks = np.argsort(np.argsort(r)).astype(np.float32) / max(2 * half - 1, 1) - 0.5
+    diff = ranks[:half] - ranks[half:2 * half]
+    grads = [-(np.tensordot(diff, e, axes=1)) / (2 * half * SIGMA) + WD * p for e, p in zip(eps, params)]
+    d.update({f"es_p{i}": p.copy() for i, p in enumerate(params)})
+    d.update({f"es_eps{i}": e for i, e in enumerate(eps)})
+    d.update({f"es_g{i}": g for i, g in enumerate(grads)})
+    d["es_ret"] = r
+    # SAC: SAC.learn itself, with its random draws replaced by saved ones
+    agent = Agent(sim.OBS_DIM, sim.ACT_DIM, (32, 24), seed=5)
+    sac = SAC(agent, np.random.default_rng(0), 64, 20, 1, seed=2)
+    n = 50
+    obs, act, nxt = f32(n, sim.OBS_DIM), np.clip(f32(n, sim.ACT_DIM), -1, 1), f32(n, sim.OBS_DIM)
+    rew, done = f32(n), (rng.random(n) < 0.2).astype(np.float32)
+    sac.remember(obs, act, rew, nxt, done)
+    for q in sac.q_slow:                      # slow critics a little apart from the real ones
+        for p in q.params:
+            p += 0.05 * f32(*p.shape)
+    for p in sac.anchor.params:               # the brain has moved since the hand-over
+        p += 0.05 * f32(*p.shape)
+    sac.actor.params[-1] += 1.5               # some outputs outside [-1, 1]
+    sac.log_std[:] = [-0.8, -1.2, -0.3]
+    sac.actor_wait, sac.hold = 0, 1234
+    idx, noise_next, noise = rng.integers(0, n, 20), f32(20, sim.ACT_DIM), f32(20, sim.ACT_DIM)
+    draws = iter([noise_next, noise])
+    sac.rng = type("R", (), {"integers": lambda self, *a: idx})()
+    sac.randn = lambda shape: next(draws)
+    save = lambda tag: d.update(
+        {f"sac_{tag}_actor{i}": p.copy() for i, p in enumerate(sac.actor.params)} |
+        {f"sac_{tag}_q{k}_{i}": p.copy() for k, q in enumerate(sac.q + sac.q_slow) for i, p in enumerate(q.params)} |
+        {f"sac_{tag}_log_std": sac.log_std.copy(), f"sac_{tag}_log_alpha": sac.log_alpha.copy()})
+    save("before")
+    d.update({f"sac_anchor{i}": p.copy() for i, p in enumerate(sac.anchor.params)})
+    d.update(sac_obs=obs, sac_act=act, sac_nxt=nxt, sac_rew=rew, sac_done=done, sac_idx=idx.astype(np.int64),
+             sac_noise_next=noise_next, sac_noise=noise)
+    stats = sac.learn()
+    save("after")
+    d["sac_stats"] = np.array([stats["q_loss"], stats["q"], stats["alpha"], stats["entropy"]])
+    np.savez(os.path.join(out, "es_sac.npz"), **d)
+
+
 def record_brains(out):
     """A brain trained for two rounds by Python, and an old-format brain before and after Python upgrades it."""
     import shutil
@@ -288,6 +341,7 @@ def main():
     save("summary.json", record_summary(n_flights))
     save("level_stats.json", record_level_stats(4000))
     record_learning(out)
+    record_es_sac(out)
     record_brains(out)
     setup(SETUPS[0])
     print("fixtures written to", os.path.abspath(out))

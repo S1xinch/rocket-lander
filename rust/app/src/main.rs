@@ -1,5 +1,6 @@
 //! Rocket Lander (eframe + wgpu): a desktop app, and the same app as a web page (web.rs).
-//! `--selftest <prefix>` saves a screenshot of each tab and quits.
+//! `--selftest <prefix>` saves a screenshot of each tab and quits; `--swap-check <file>` tests the updater's file swap.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod background;
@@ -10,6 +11,8 @@ mod settings;
 mod style;
 mod theme;
 mod training;
+#[cfg(not(target_arch = "wasm32"))]
+mod updater;
 mod view;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -24,6 +27,8 @@ struct Shell {
     selftest: Option<(String, usize, u32)>, // file prefix, tab index, frames waited on it
     #[cfg(not(target_arch = "wasm32"))]
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    started: bool,
     #[cfg(target_arch = "wasm32")]
     open_tab: Option<usize>, // the page's #selftest=N address opens that selftest tab, for browser tests
 }
@@ -39,6 +44,10 @@ impl eframe::App for Shell {
         self.app.frame(ui);
         #[cfg(target_arch = "wasm32")]
         web::store_changes();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !std::mem::replace(&mut self.started, true) && self.selftest.is_none() {
+            self.app.startup(ui.ctx());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.selftest(ui.ctx());
     }
@@ -121,6 +130,11 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    updater::log_panics();
+    if let Some(i) = args.iter().position(|a| a == "--swap-check") {
+        updater::swap_check(std::path::Path::new(args.get(i + 1).map_or("swap.txt", |s| s)));
+        return Ok(());
+    }
     let selftest = args
         .iter()
         .position(|a| a == "--selftest")
@@ -129,7 +143,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rocket Lander")
             .with_inner_size([1000.0, 820.0])
-            .with_min_inner_size([1000.0, 820.0]),
+            .with_min_inner_size([1000.0, 820.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).unwrap_or_default(),
+            ),
         ..Default::default()
     };
     eframe::run_native(
@@ -138,7 +155,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             style::fonts(&cc.egui_ctx);
             let _ = std::fs::create_dir_all(settings::app_dir());
-            Ok(Box::new(Shell { app: app::App::new(), selftest, shot: Arc::default() }))
+            Ok(Box::new(Shell { app: app::App::new(), selftest, shot: Arc::default(), started: false }))
         }),
     )
 }

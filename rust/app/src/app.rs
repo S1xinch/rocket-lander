@@ -107,6 +107,10 @@ pub struct App {
     confirm_resize: bool,
     resize_status: String,
     creatures: Creatures,
+    #[cfg(not(target_arch = "wasm32"))]
+    updates: crate::updater::Updates,
+    #[cfg(not(target_arch = "wasm32"))]
+    log_status: String,
 }
 
 impl App {
@@ -163,6 +167,10 @@ impl App {
             confirm_resize: false,
             resize_status: String::new(),
             creatures: Creatures::new(&cfg),
+            #[cfg(not(target_arch = "wasm32"))]
+            updates: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            log_status: String::new(),
             cfg,
         };
         app.reload_brain();
@@ -862,6 +870,8 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_training();
         self.creatures.poll();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.swap_in_update();
         if self.styled != Some(self.t.dark) {
             crate::style::apply(&ctx, &self.t);
             self.styled = Some(self.t.dark);
@@ -913,7 +923,106 @@ impl App {
             }
             _ => self.draw_world(ui),
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.update_banner(&ctx);
         ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------ updates (computer only)
+    /// Once at start (not in the selftest): tidy up after the last update and check for the next one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn startup(&mut self, ctx: &egui::Context) {
+        crate::updater::cleanup_old();
+        if self.cfg.flag("check_updates_on_start") {
+            self.updates.check(self.cfg.flag("auto_install_updates"), ctx);
+        }
+    }
+
+    /// A downloaded update is ready: save everything, then swap it in and restart (this only returns if it failed).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn swap_in_update(&mut self) {
+        let Some(ready) = self.updates.lock().ready.take() else { return };
+        self.shutdown();
+        let msg = ready.run();
+        let mut s = self.updates.lock();
+        (s.status, s.busy) = (msg, false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        let version = {
+            let s = self.updates.lock();
+            match &s.info {
+                Some(i) if !s.dismissed && self.screen != Screen::Settings => i.version.clone(),
+                _ => return,
+            }
+        };
+        let full = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("update-banner"))
+            .fixed_pos(pos2(full.left() + 16.0, full.bottom() - 96.0))
+            .show(ctx, |ui| {
+                egui::Frame::new().fill(self.t.panel).stroke(Stroke::new(1.0, self.t.line)).inner_margin(12.0).show(
+                    ui,
+                    |ui| {
+                        ui.label(egui::RichText::new(format!("Update available: {version}")).color(self.t.ink));
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([160.0, 30.0], egui::Button::new("Install and restart")).clicked() {
+                                self.updates.install(ctx);
+                            }
+                            if ui.add_sized([80.0, 30.0], egui::Button::new("Later")).clicked() {
+                                self.updates.lock().dismissed = true;
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn updates_settings(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.toggle_row(ui, "check_updates_on_start", "Check for updates on open");
+        self.toggle_row(ui, "auto_install_updates", "Install updates automatically");
+        let (installable, status) = {
+            let s = self.updates.lock();
+            let status = match s.progress {
+                Some(p) => format!("Downloading... {:.0}%", p * 100.0),
+                None => s.status.clone(),
+            };
+            (s.info.as_ref().filter(|_| !s.busy).map(|i| i.version.clone()), status)
+        };
+        ui.horizontal(|ui| {
+            if ui.add_sized([140.0, 30.0], egui::Button::new("Check for updates")).clicked() {
+                self.updates.check(false, &ctx);
+            }
+            if let Some(v) = installable
+                && ui.add_sized([150.0, 30.0], egui::Button::new(format!("Install {v}"))).clicked()
+            {
+                self.updates.install(&ctx);
+            }
+        });
+        if !status.is_empty() {
+            self.muted(ui, &status);
+        }
+        ui.horizontal(|ui| {
+            if ui.add_sized([140.0, 30.0], egui::Button::new("Open error log")).clicked() {
+                self.log_status = crate::updater::open_error_log();
+            }
+            if ui.add_sized([150.0, 30.0], egui::Button::new("Copy error log")).clicked() {
+                let text = crate::updater::read_error_log();
+                self.log_status = if text.trim().is_empty() {
+                    "No errors logged. Nice.".into()
+                } else {
+                    let start = text.len().saturating_sub(60_000); // the latest errors are the useful ones
+                    let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+                    ctx.copy_text(text[start..].to_string());
+                    "Copied the error log. Paste it into a message or issue.".into()
+                };
+            }
+        });
+        if !self.log_status.is_empty() {
+            self.muted(ui, &self.log_status.clone());
+        }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -1371,8 +1480,13 @@ impl App {
         }
         self.toggle_row(ui, "engine_failures", "Engine failures");
         self.toggle_row(ui, "surprises", "Surprises on every level");
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         self.muted(ui, "Training changes take effect when you leave Settings.");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.add_space(8.0);
+            self.updates_settings(ui);
+        }
     }
 
     fn toggle_row(&mut self, ui: &mut Ui, key: &str, label: &str) {

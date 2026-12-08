@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: rust/rl-core
+        working-directory: rust
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,11 +26,25 @@ jobs:
         run: |
           pip install numpy
           python tools/record_parity.py
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
       - run: cargo clippy --release --all-targets -- -D warnings
       - name: Unit and parity tests
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --workspace -- --nocapture
       - name: Builds for the browser
-        run: cargo build --release --lib --target wasm32-unknown-unknown
+        run: cargo build --release -p rl-core --lib --target wasm32-unknown-unknown
       - name: Speed
-        run: cargo run --release --bin rl-bench 2
+        run: cargo run --release -p rl-core --bin rl-bench 2
+
+  app:
+    # the desktop app builds on the systems it ships for (Linux is covered by clippy above)
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p rocket-lander

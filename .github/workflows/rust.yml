@@ -1,0 +1,36 @@
+name: Rust port
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: ["rust/**", "tools/record_parity.py", "rocketlander/sim.py", "rocketlander/levels.py", ".github/workflows/rust.yml"]
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/rl-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - name: Record what the Python simulator does
+        working-directory: .
+        run: |
+          pip install numpy
+          python tools/record_parity.py
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - name: Unit and parity tests
+        run: cargo test --release -- --nocapture
+      - name: Builds for the browser
+        run: cargo build --release --lib --target wasm32-unknown-unknown
+      - name: Speed
+        run: cargo run --release --bin rl-bench 2

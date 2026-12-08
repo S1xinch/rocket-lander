@@ -1,0 +1,11 @@
+[package]
+name = "rl-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rand = { version = "0.10", default-features = false }
+rand_pcg = "0.10"
+
+[dev-dependencies]
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }

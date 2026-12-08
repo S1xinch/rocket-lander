@@ -59,6 +59,12 @@ jobs:
         working-directory: .
         shell: bash
         run: tools/package_rust.sh ${{ runner.os == 'Windows' && 'windows' || 'mac' }} 0.0.0
+      - name: Keep the test build (download it from the run's summary page)
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build-${{ runner.os }}
+          path: ${{ runner.os == 'Windows' && 'dist/RocketLander-windows.zip' || 'dist/RocketLander.dmg' }}
+          retention-days: 14
 
   web:
     # the web page (rust/web): built on every run, published to GitHub Pages from main

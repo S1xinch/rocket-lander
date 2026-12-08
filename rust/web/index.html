@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rocket Lander: teach a rocket to land itself</title>
+<meta name="description" content="A free game where an AI learns to land a rocket by trial and error, on your own computer. Windows, Mac, or in your browser.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+  :root { --bg: #f4efe6; --ink: #2b2622; --muted: #6f655c; --line: #d9cfc2; --accent: #c8452c; --card: #fbfaf6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 64rem; margin: 0 auto; padding: 3rem 1.25rem 2rem; }
+  h1 { font-size: 2.6rem; line-height: 1.15; margin: 0 0 0.75rem; letter-spacing: -0.01em; }
+  .lead { font-size: 1.2rem; color: var(--muted); max-width: 38rem; margin: 0 0 1.75rem; }
+  .get { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-bottom: 0.5rem; }
+  .btn { display: inline-block; padding: 0.8rem 1.3rem; border-radius: 6px; border: 1px solid var(--ink);
+    color: var(--ink); text-decoration: none; font-weight: 600; background: var(--card); }
+  .btn.primary { background: var(--ink); color: var(--bg); }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary:hover { background: #000; }
+  .note { color: var(--muted); font-size: 0.95rem; margin: 0.25rem 0 2.5rem; }
+  img.shot { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; display: block; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.5rem; margin: 2.5rem 0; }
+  .cols h2 { font-size: 1.1rem; margin: 0 0 0.35rem; }
+  .cols p { margin: 0; color: var(--muted); }
+  h2.all { font-size: 1.2rem; margin: 2.5rem 0 0.5rem; }
+  ul.all { padding-left: 1.2rem; margin: 0; }
+  footer { border-top: 1px solid var(--line); margin-top: 3rem; padding-top: 1rem; color: var(--muted); font-size: 0.9rem; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rocket Lander</h1>
+  <p class="lead">Teach a rocket to land itself. It starts out crashing every time and learns by trial and error,
+  level by level, until it can thread gaps, ride out wind and touch down on a moving barge.</p>
+
+  <div class="get" id="get">
+    <a class="btn primary" id="main" href="play/">Play in your browser</a>
+    <a class="btn" id="second" href="#all">Other downloads</a>
+  </div>
+  <p class="note" id="note">Free. Training runs on your own device and nothing is sent anywhere.</p>
+
+  <img class="shot" src="screenshot.png" width="1000" height="820"
+       alt="The Train tab: the AI rocket flying level 5 past striped blocks, with landing rates per level on the right">
+
+  <div class="cols">
+    <div><h2>Watch it learn</h2><p>Practice runs, landing rates per level and the levels it has unlocked update as it trains.</p></div>
+    <div><h2>Look inside its brain</h2><p>See the network live, trace which inputs drive each output, and grow the brain without losing what it learned.</p></div>
+    <div><h2>Build your own tests</h2><p>Make levels in the Sandbox and train on them, or evolve walking, jumping and swimming creatures.</p></div>
+  </div>
+
+  <h2 class="all" id="all">All downloads</h2>
+  <ul class="all">
+    <li><a href="https://github.com/S1xinch/rocket-lander/releases/latest/download/RocketLander-windows.zip">Windows</a> (zip: unzip it and run RocketLander.exe)</li>
+    <li><a href="https://github.com/S1xinch/rocket-lander/releases/latest/download/RocketLander.dmg">Mac</a> (Apple Silicon, M1 or newer)</li>
+    <li><a href="play/">Browser</a> (works on iPhone and iPad; progress stays in that browser)</li>
+    <li><a href="https://github.com/S1xinch/rocket-lander/releases">Every release</a> and <a href="https://github.com/S1xinch/rocket-lander">the source code</a></li>
+  </ul>
+
+  <footer><a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a></footer>
+</main>
+<script>
+// Offer the download that fits this device first. iPads report themselves as Macs, so touch decides.
+(() => {
+  const ua = navigator.userAgent;
+  const rel = "https://github.com/S1xinch/rocket-lander/releases/latest/download/";
+  const main = document.getElementById("main"), second = document.getElementById("second"), note = document.getElementById("note");
+  const touchMac = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+  if (/Windows/.test(ua)) {
+    main.href = rel + "RocketLander-windows.zip"; main.textContent = "Download for Windows";
+    second.href = "play/"; second.textContent = "Play in your browser";
+    note.textContent = "Free. Unzip it and run RocketLander.exe. Training runs on your own computer and nothing is sent anywhere.";
+  } else if (/Macintosh/.test(ua) && !touchMac) {
+    main.href = rel + "RocketLander.dmg"; main.textContent = "Download for Mac";
+    second.href = "play/"; second.textContent = "Play in your browser";
+    note.textContent = "Free, for Apple Silicon Macs (M1 or newer). If macOS blocks it the first time, open System Settings, Privacy & Security, and choose Open Anyway.";
+  }
+})();
+</script>
+</body>
+</html>

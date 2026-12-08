@@ -11,7 +11,7 @@ use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rl_core::levels::{LEVEL_NAMES, Rng, TOP_LEVEL, make_level, respawn};
 use rl_core::route::RouteMap;
 use rl_core::sim::{Cfg, DT, Level, Outcome, Rocket, WORLDS};
-use rl_core::trainer::{Method, Options, PASS_RATE, commas};
+use rl_core::trainer::{Device, Method, Options, PASS_RATE, commas};
 use rl_core::{brain, files};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -216,12 +216,13 @@ impl App {
             method: Method::parse(self.cfg.text("train_method")),
             focus_level: self.focus_level,
             sandbox: self.sandbox_train.clone(),
+            device: Device::parse(self.cfg.text("train_device")),
         }
     }
 
     fn wanted_setup(&self) -> String {
         let o = self.train_options();
-        format!("{:?} {:?} {} {}", o.cfg, o.method, o.focus_level, o.sandbox.is_some())
+        format!("{:?} {:?} {} {} {:?}", o.cfg, o.method, o.focus_level, o.sandbox.is_some(), o.device)
     }
 
     fn training(&self) -> bool {
@@ -1464,6 +1465,23 @@ impl App {
             let order = ["ppo", "es", "sac"];
             let i = order.iter().position(|&m| m == method).unwrap_or(0);
             self.cfg.set("train_method", order[(i + 1) % 3]);
+        }
+        if cfg!(not(target_arch = "wasm32")) && method == "ppo" {
+            let device = self.cfg.text("train_device").to_string();
+            let label = match device.as_str() {
+                "cpu" => "Processor",
+                "gpu" => "Graphics card",
+                _ => "Auto (picks the faster)",
+            };
+            let mut next = false;
+            self.row(ui, "Learning on", "", |ui| {
+                next = ui.add_sized([200.0, 30.0], egui::Button::new(label)).clicked()
+            });
+            if next {
+                let order = ["auto", "gpu", "cpu"];
+                let i = order.iter().position(|&m| m == device).unwrap_or(0);
+                self.cfg.set("train_device", order[(i + 1) % 3]);
+            }
         }
         let cfg = self.sim_cfg();
         let d = self.plus_minus(ui, "Flight time limit", &format!("{:.0} s", cfg.flight_steps() as f64 * DT));

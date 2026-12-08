@@ -37,6 +37,29 @@ pub struct Options {
     pub method: Method,
     pub focus_level: usize,     // Training Replay's "Train on this level"; 0 = normal training
     pub sandbox: Option<Level>, // the Sandbox tab's scenario to drill, flown as level 0
+    pub device: Device,         // where PPO learns (Settings' "Training device")
+}
+
+/// Where PPO's learning step runs. Flying always uses the CPU threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Device {
+    #[default]
+    Auto, // try the graphics card for one round and keep whichever was faster
+    Cpu,
+    Gpu,
+}
+
+impl Device {
+    pub fn parse(s: &str) -> Device {
+        match s {
+            "cpu" => Device::Cpu,
+            "gpu" => Device::Gpu,
+            _ => Device::Auto,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        ["auto", "cpu", "gpu"][self as usize]
+    }
 }
 
 impl Options {
@@ -58,6 +81,7 @@ impl Options {
             method: Method::parse(o["method"].as_str().unwrap_or("ppo")),
             focus_level: o["focus_level"].as_u64().unwrap_or(0) as usize,
             sandbox,
+            device: Device::parse(o["train_device"].as_str().unwrap_or("auto")),
         })
     }
 
@@ -72,6 +96,7 @@ impl Options {
             "method": (["ppo", "es", "sac"][self.method as usize]),
             "focus_level": self.focus_level,
             "sandbox": self.sandbox,
+            "train_device": self.device.key(),
         })
     }
 }
@@ -345,6 +370,12 @@ pub struct Trainer {
     pub sac: Option<Sac>,
     rng: Rng,
     log: Box<dyn FnMut(String) + Send>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu: Option<crate::gpu::Learner>,
+    #[cfg(not(target_arch = "wasm32"))]
+    compare: bool, // Auto: time one CPU round against one GPU round
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_learn: Option<f64>, // seconds that CPU round took
 }
 
 impl Trainer {
@@ -391,10 +422,16 @@ impl Trainer {
             sac: None,
             rng: Rng::new(seed ^ 0x5eed),
             log,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            compare: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_learn: None,
         };
         t.load()?;
         match t.opts.method {
-            Method::Ppo => {}
+            Method::Ppo => t.open_gpu(),
             Method::Es => t.es = Some(Es::new(&t.agent, Rng::new(seed))),
             Method::Sac => {
                 let mut sac = Sac::new(&t.agent, Rng::new(seed), CPU_SETUP, seed);
@@ -623,7 +660,68 @@ impl Trainer {
         } else {
             0.0
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu) = &self.gpu {
+            if self.compare && self.cpu_learn.is_none() {
+                let t = Instant::now();
+                let s = self.agent.update(batch, 6, 1024, None, &mut self.rng);
+                self.cpu_learn = Some(t.elapsed().as_secs_f64());
+                return s;
+            }
+            let t = Instant::now();
+            match gpu.update(&mut self.agent, batch, 6, 1024, &mut self.rng) {
+                Ok(s) => {
+                    if let Some(cpu) = self.cpu_learn.filter(|_| self.compare) {
+                        self.compare = false;
+                        let g = t.elapsed().as_secs_f64();
+                        let (cpu_ms, gpu_ms) = (cpu * 1000.0, g * 1000.0);
+                        if g < cpu {
+                            (self.log)(format!(
+                                "Learning on the graphics card: {gpu_ms:.0} ms a round vs {cpu_ms:.0} ms \
+                                on the processor ({}).",
+                                gpu.name
+                            ));
+                        } else {
+                            (self.log)(format!(
+                                "The processor learns faster here ({cpu_ms:.0} ms a round vs {gpu_ms:.0} ms \
+                                on {}), so training stays on it.",
+                                gpu.name
+                            ));
+                            self.gpu = None;
+                        }
+                    }
+                    return s;
+                }
+                Err(e) => {
+                    (self.log)(format!(
+                        "The graphics card stopped working for training ({e}), so it carries on on the \
+                        processor."
+                    ));
+                    self.gpu = None;
+                }
+            }
+        }
         self.agent.update(batch, 6, 1024, None, &mut self.rng)
+    }
+
+    /// Settings' Training device: open the graphics card for PPO's learning step unless the CPU was picked.
+    fn open_gpu(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.opts.device != Device::Cpu {
+            match crate::gpu::Learner::new(self.opts.device == Device::Gpu) {
+                Ok(g) => {
+                    if self.opts.device == Device::Gpu {
+                        (self.log)(format!("Learning on the graphics card ({}).", g.name));
+                    }
+                    self.compare = self.opts.device == Device::Auto;
+                    self.gpu = Some(g);
+                }
+                Err(e) if self.opts.device == Device::Gpu => (self.log)(format!(
+                    "No graphics card could be used for training ({e}), so it learns on the processor."
+                )),
+                Err(_) => {}
+            }
+        }
     }
 
     /// Landing rate of the brain itself (no exploring noise) on fixed layouts of the unlocked levels.

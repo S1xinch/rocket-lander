@@ -2,6 +2,7 @@
 //! The Python code in rocketlander/ is the reference; the tests in tests/ check this crate against it.
 
 pub mod brain;
+pub mod creatures;
 pub mod es;
 pub mod levels;
 pub mod nn;

@@ -136,3 +136,37 @@ fn es_and_sac_train_the_same_brain_and_sac_keeps_its_critics() {
     assert_eq!(again.sac.as_ref().unwrap().hold, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn growing_a_brain_keeps_what_it_learned_and_shrinking_starts_fresh() {
+    use rl_core::brain::brain_shape;
+    use rl_core::nn::{Tensor, forward};
+    use rl_core::sim::OBS_DIM;
+    use rl_core::trainer::resize_brain;
+    let dir = scratch("resize");
+    copy_dir(&fixture("trained"), &dir);
+    let actor = |d: &Path| -> Vec<Tensor> {
+        let p = npz::read(&d.join("policy.npz")).unwrap();
+        let n = p.keys().filter(|k| k.starts_with('w')).count();
+        (0..n)
+            .flat_map(|i| [format!("w{i}"), format!("b{i}")])
+            .map(|k| {
+                let (s, v) = p[&k].f32().unwrap();
+                Tensor::new(s, v.to_vec())
+            })
+            .collect()
+    };
+    let obs = Tensor::new(&[4, OBS_DIM], (0..4 * OBS_DIM).map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0).collect());
+    let before = forward(&actor(&dir), &obs).0;
+    let old = brain_shape(&dir);
+    let bigger: Vec<usize> = old.iter().map(|w| w * 2).chain([old[old.len() - 1] * 2]).collect();
+    assert_eq!(resize_brain(&dir, &bigger, 1).unwrap(), "grown");
+    assert_eq!(brain_shape(&dir), bigger);
+    let after = forward(&actor(&dir), &obs).0;
+    let worst = before.data.iter().zip(&after.data).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.05, "grown brain acts differently by {worst}");
+    assert_eq!(resize_brain(&dir, &bigger, 1).unwrap(), "same");
+    assert_eq!(resize_brain(&dir, &[32], 1).unwrap(), "reset");
+    assert!(!dir.join("policy.npz").exists() && brain_shape(&dir) == [32]);
+    let _ = std::fs::remove_dir_all(dir);
+}

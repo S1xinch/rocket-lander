@@ -325,6 +325,53 @@ def record_brains(out):
     assert trainer.check_brain(os.path.join(root, "old_upgraded"))
 
 
+CREATURE_CASES = [("Walker", "run", "earth", False), ("Crawler", "climb", "mars", False),
+                  ("Worm", "obstacles", "earth", True), ("Hopper", "jump", "moon", False),
+                  ("Bird", "fly", "earth", False), ("Bird", "swim", "heavy", True)]
+
+
+def record_creatures(out):
+    """Every tick of three creatures per case (state, brain inputs and muscle targets), so Rust can be checked
+    one tick at a time from Python's state; plus a Python-saved evolution for Rust to carry on."""
+    from rocketlander import creatures as cr
+    d = {}
+    for c, (name, task_key, world, shape) in enumerate(CREATURE_CASES):
+        body, task = cr.PRESETS[name](), cr.TASKS[task_key]
+        sizes = cr.layer_sizes(body, (12,))
+        rng = np.random.default_rng(100 + c)
+        g = cr.random_genomes(3, sizes, rng)
+        if shape:
+            g = np.concatenate([g, rng.normal(0, 1, (3, cr.n_shape(body, True))).astype(np.float32)], axis=1)
+        w, layers = cr.make_world(body, task, g, sizes, gravity=cr.WORLDS[world][1])
+        keys = ("p", "v", "act", "contact", "best_low", "best_rise", "sum_low", "air_dx")
+        rec = {k: [] for k in keys + ("obs", "targets", "dead")}
+        for _ in range(int(round(task.seconds / cr.TICK))):
+            for k in keys:
+                rec[k].append(np.array(getattr(w, k), np.float64))
+            rec["dead"].append(w.dead.astype(np.float64))
+            rec["obs"].append(w.observe())
+            t = w.think(layers)
+            rec["targets"].append(t)
+            w.tick(t)
+        for k in keys:
+            rec[k].append(np.array(getattr(w, k), np.float64))
+        rec["dead"].append(w.dead.astype(np.float64))
+        for k, v in rec.items():
+            d[f"c{c}_{k}"] = np.array(v)
+        d[f"c{c}_genomes"] = g
+        d[f"c{c}_rest0"] = np.array(w.rest0)
+        d[f"c{c}_fitness"] = w.fitness()
+    np.savez(os.path.join(out, "creatures.npz"), **d)
+    # a short evolution saved by Python, with an evolving body
+    folder = os.path.join(out, "creatures")
+    os.makedirs(folder, exist_ok=True)
+    e = cr.Evolution(cr.PRESETS["Hopper"](), cr.TASKS["jump"], pop=24, seed=4, world="moon", shape=True)
+    e.step()
+    e.step()
+    e.save(os.path.join(folder, "evolution_jump_moon_body.npz"))
+    e.body.save(os.path.join(folder, "body.json"))
+
+
 def main():
     args = sys.argv[1:]
     n_flights = 3000
@@ -343,6 +390,7 @@ def main():
     record_learning(out)
     record_es_sac(out)
     record_brains(out)
+    record_creatures(out)
     setup(SETUPS[0])
     print("fixtures written to", os.path.abspath(out))
 

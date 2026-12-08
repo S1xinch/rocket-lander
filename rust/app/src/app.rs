@@ -1,5 +1,7 @@
 //! The app: top bar of tabs, the world on the left, a panel on the right (rocketlander/app.py).
 
+use crate::brainview::{self, BrainView};
+use crate::creaturesview::Creatures;
 use crate::policy::Policy;
 use crate::settings::{self, Settings};
 use crate::theme::{self, Theme};
@@ -26,25 +28,34 @@ pub enum Screen {
     Watch,
     Replay,
     Sandbox,
+    Brain,
+    Creatures,
     Settings,
 }
 
-pub const SELFTEST: [(Screen, bool); 6] = [
+pub const SELFTEST: [(Screen, bool); 10] = [
     (Screen::Train, false),
     (Screen::Watch, false),
     (Screen::Replay, false),
     (Screen::Sandbox, false),
+    (Screen::Brain, false),
+    (Screen::Creatures, false), // Build
+    (Screen::Creatures, false), // Evolve, evolving
     (Screen::Settings, false),
     (Screen::Train, true),
+    (Screen::Creatures, true), // a creature's brain in dark mode
 ];
 
-const TABS: [(Screen, &str); 5] = [
+const TABS: [(Screen, &str); 7] = [
     (Screen::Train, "Train"),
     (Screen::Watch, "Watch"),
     (Screen::Replay, "Training Replay"),
     (Screen::Sandbox, "Sandbox"),
+    (Screen::Brain, "Brain"),
+    (Screen::Creatures, "Creatures"),
     (Screen::Settings, "Settings"),
 ];
+const WIDTHS: [usize; 5] = [32, 64, 128, 256, 512]; // brain builder choices
 
 enum Drag {
     Spawn(f64, f64),
@@ -91,6 +102,11 @@ pub struct App {
     pending_steps: f64,
     view: View,
     styled: Option<bool>, // the theme egui's widgets were last styled with
+    brain_view: BrainView,
+    brain_plan: Option<(usize, usize)>, // brain builder: hidden layers, neurons per layer
+    confirm_resize: bool,
+    resize_status: String,
+    creatures: Creatures,
 }
 
 impl App {
@@ -143,6 +159,11 @@ impl App {
             pending_steps: 0.0,
             view: View::fit(Rect::from_min_size(Pos2::ZERO, vec2(670.0, 774.0)), &Cfg::default()),
             styled: None,
+            brain_view: BrainView::rocket(),
+            brain_plan: None,
+            confirm_resize: false,
+            resize_status: String::new(),
+            creatures: Creatures::new(&cfg),
             cfg,
         };
         app.reload_brain();
@@ -284,7 +305,8 @@ impl App {
     }
 
     fn goto(&mut self, s: Screen, ctx: &egui::Context) {
-        if self.screen == Screen::Train && s != Screen::Train {
+        let watching = |x: Screen| matches!(x, Screen::Train | Screen::Brain);
+        if watching(self.screen) && !watching(s) {
             self.reload_brain();
         }
         if self.screen == Screen::Settings
@@ -297,7 +319,8 @@ impl App {
         self.screen = s;
         self.drag = None;
         match s {
-            Screen::Train | Screen::Settings => self.new_train_round(),
+            Screen::Train | Screen::Settings | Screen::Brain => self.new_train_round(),
+            Screen::Creatures => self.creatures.new_replay(&self.cfg),
             Screen::Watch => self.new_watch_round(),
             Screen::Replay => self.start_replay(),
             Screen::Sandbox => self.start_sandbox(),
@@ -649,13 +672,18 @@ impl App {
     }
 
     fn update(&mut self) {
+        if self.screen == Screen::Creatures {
+            self.creatures.update(&self.cfg);
+            return;
+        }
         self.step_flyers();
         if !self.all_done() {
             return;
         }
         self.round_wait += 1;
         match self.screen {
-            Screen::Train | Screen::Settings => {
+            Screen::Creatures => {}
+            Screen::Train | Screen::Settings | Screen::Brain => {
                 if self.round_wait > 40 {
                     self.new_train_round();
                 }
@@ -692,6 +720,142 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ brain tab
+    fn brain_hidden(&self) -> Vec<usize> {
+        self.policy
+            .weights
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(self.policy.weights.len() / 2 - 1)
+            .map(|p| p[0].cols())
+            .collect()
+    }
+
+    fn plan(&mut self) -> (usize, usize) {
+        let h = self.brain_hidden();
+        *self.brain_plan.get_or_insert_with(|| {
+            let big = h.iter().copied().max().unwrap_or(128) as i64;
+            (h.len(), *WIDTHS.iter().min_by_key(|&&w| (w as i64 - big).abs()).unwrap())
+        })
+    }
+
+    fn planned_hidden(&mut self) -> Vec<usize> {
+        let (n, w) = self.plan();
+        vec![w; n]
+    }
+
+    fn resize_label(&mut self) -> &'static str {
+        let (new, cur, trained) = (self.planned_hidden(), self.brain_hidden(), !self.meta().is_null());
+        if new == cur {
+            "This is the current brain"
+        } else if rl_core::nn::can_grow(&cur, &new) || !trained {
+            if trained { "Grow brain (keeps what it learned)" } else { "Use this brain" }
+        } else if self.confirm_resize {
+            "Click again: this starts a fresh brain"
+        } else {
+            "Shrink brain (starts fresh)"
+        }
+    }
+
+    fn apply_resize(&mut self) {
+        let (new, cur) = (self.planned_hidden(), self.brain_hidden());
+        if new == cur {
+            return;
+        }
+        if !rl_core::nn::can_grow(&cur, &new) && !self.meta().is_null() && !self.confirm_resize {
+            self.confirm_resize = true;
+            return;
+        }
+        self.confirm_resize = false;
+        self.stop_training(true);
+        let seed = self.rng.integers(0, 1 << 30) as u64;
+        self.resize_status = match rl_core::trainer::resize_brain(&self.brain, &new, seed) {
+            Ok("grown") => "Grown. It flies almost exactly as before and learns from here.".into(),
+            Ok("reset") => "New brain at that size. It needs training from the start.".into(),
+            Ok(_) => String::new(),
+            Err(e) => format!("Couldn't change the brain: {e}"),
+        };
+        self.reload_brain();
+        self.brain_view = BrainView::rocket();
+    }
+
+    fn draw_brain(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        let Some(f) = self.flyers.iter().find(|f| !f.rocket.done).or(self.flyers.first()) else { return };
+        let obs32 = f.rocket.observe();
+        let obs: Vec<f64> = obs32.iter().map(|&x| x as f64).collect();
+        let value = self.policy.value(&obs32).map(|v| v as f64);
+        let layers = brainview::from_tensors(&self.policy.weights);
+        self.brain_view.show(ui, area, &self.t, &layers, &obs, value);
+    }
+
+    fn brain_panel(&mut self, ui: &mut Ui) {
+        self.heading(ui, "The rocket's brain");
+        let m = self.meta();
+        let w = &self.policy.weights;
+        let n_params: usize = w.iter().map(|t| t.data.len()).sum();
+        let mut sizes = vec![w[0].rows()];
+        sizes.extend(w.as_chunks::<2>().0.iter().map(|p| p[0].cols()));
+        let join = |s: &[usize]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" > ");
+        self.line(ui, &format!("Layers: {}", join(&sizes)));
+        self.line(ui, &format!("Connections and biases: {}", commas(n_params as u64)));
+        self.line(
+            ui,
+            &if m.is_null() {
+                "Not trained yet".into()
+            } else {
+                format!("Trained for {} steps", commas(m["timesteps"].as_u64().unwrap_or(0)))
+            },
+        );
+        ui.add_space(6.0);
+        self.muted(
+            ui,
+            &format!("Left: the {} numbers it senses. Right: throttle, engine angle and side thrusters.", sizes[0]),
+        );
+        self.muted(
+            ui,
+            "Dots light up live as one rocket flies: orange positive, blue negative. With Live signal on, lines are the \
+             connections carrying the most right now; off, the strongest weights. Hover a dot or line to see what it is. \
+             Scroll to zoom in for every neuron and more lines. Click a dot to trace its strongest chain from inputs to \
+             outputs. Confidence (top right) is the critic's live guess of how the flight will go.",
+        );
+        self.muted(ui, "The graph below shows one output against one input, with a polynomial that matches it. Click an input or output dot to change it.");
+        let (n, width) = self.plan();
+        let new = vec![width; n];
+        let inputs = sizes[0];
+        let chain = |h: &[usize]| -> Vec<usize> {
+            std::iter::once(inputs).chain(h.iter().copied()).chain([rl_core::sim::ACT_DIM]).collect()
+        };
+        let work = |h: &[usize]| chain(h).windows(2).map(|x| x[0] * x[1]).sum::<usize>() as f64;
+        let weights = chain(&new).windows(2).map(|x| x[0] * x[1] + x[1]).sum::<usize>();
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let label = self.resize_label();
+            if self.button(ui, label, false, 34.0) {
+                self.apply_resize();
+            }
+            let d_w = self.plus_minus(ui, "Neurons per layer", &width.to_string());
+            let d_n = self.plus_minus(ui, "Hidden layers", &n.to_string());
+            if d_w != 0 || d_n != 0 {
+                let i = WIDTHS.iter().position(|&x| x == width).unwrap_or(2) as i64;
+                self.brain_plan = Some(((n as i64 + d_n).clamp(1, 4) as usize, WIDTHS[(i + d_w).clamp(0, 4) as usize]));
+                self.confirm_resize = false;
+            }
+            self.muted(
+                ui,
+                &format!(
+                    "Size: {} weights, about {:.1}x the work",
+                    commas(weights as u64),
+                    work(&new) / work(&rl_core::ppo::DEFAULT_HIDDEN)
+                ),
+            );
+            ui.label(egui::RichText::new("Brain builder").font(font(17.0, "semibold")).color(self.t.ink));
+            if !self.resize_status.is_empty() {
+                ui.label(egui::RichText::new(self.resize_status.clone()).color(self.t.ok));
+            }
+        });
+    }
+
     fn toggle_dark(&mut self) {
         self.cfg.flip("dark");
         self.t = theme::get(self.cfg.flag("dark"));
@@ -701,6 +865,7 @@ impl App {
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_training();
+        self.creatures.poll();
         if self.styled != Some(self.t.dark) {
             crate::style::apply(&ctx, &self.t);
             self.styled = Some(self.t.dark);
@@ -740,11 +905,17 @@ impl App {
             .resizable(false)
             .frame(egui::Frame::new().fill(self.t.panel).inner_margin(16.0).stroke(Stroke::new(1.0, self.t.line)))
             .show(ui, |ui| self.panel(ui));
-        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(self.t.screen)).show(ui, |ui| {
-            if self.screen == Screen::Sandbox {
-                self.sandbox_mouse(ui);
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(self.t.screen)).show(ui, |ui| match self.screen {
+            Screen::Creatures => {
+                let area = ui.max_rect();
+                self.creatures.draw(ui, area, &self.cfg, &self.t);
             }
-            self.draw_world(ui);
+            Screen::Brain => self.draw_brain(ui),
+            Screen::Sandbox => {
+                self.sandbox_mouse(ui);
+                self.draw_world(ui);
+            }
+            _ => self.draw_world(ui),
         });
         ctx.request_repaint();
     }
@@ -788,6 +959,7 @@ impl App {
         let m = self.meta();
         let n = |k: &str, m: &Value| commas(m[k].as_u64().unwrap_or(0));
         match self.screen {
+            Screen::Brain | Screen::Creatures => {}
             Screen::Train | Screen::Settings => {
                 let lv = self.train_view_level;
                 d.counter(
@@ -864,6 +1036,8 @@ impl App {
             Screen::Watch | Screen::Replay => self.levels_panel(ui, &ctx),
             Screen::Sandbox => self.sandbox_panel(ui, &ctx),
             Screen::Settings => self.settings_panel(ui),
+            Screen::Brain => self.brain_panel(ui),
+            Screen::Creatures => self.creatures.panel(ui, &mut self.cfg, &self.t),
         }
     }
 
@@ -1240,15 +1414,20 @@ impl App {
         if i == 0 {
             self.start_training(ctx); // the last shot (Train again) then shows it running
         }
+        if i == 6 {
+            self.creatures.selftest_evolve(&self.cfg, ctx);
+        }
+        self.creatures.show_brain = i == 9;
     }
 
     pub fn shutdown(&mut self) {
+        self.creatures.stop();
         self.stop_training(true);
     }
 }
 
 /// A button in the Python app's style: when on, filled with the accent ink and its text in btn_on_text.
-fn btn<'a>(t: &Theme, label: impl Into<String>, on: bool) -> egui::Button<'a> {
+pub fn btn<'a>(t: &Theme, label: impl Into<String>, on: bool) -> egui::Button<'a> {
     let text = egui::RichText::new(label.into());
     if on { egui::Button::new(text.color(t.btn_on_text)).fill(t.btn_on) } else { egui::Button::new(text) }
 }

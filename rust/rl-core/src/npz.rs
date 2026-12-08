@@ -81,7 +81,7 @@ fn parse_npy(bytes: &[u8]) -> std::io::Result<Array> {
         d if d.starts_with("<U") => {
             // UTF-32 code points, padded with zeros
             let chars = chunks(4 * d[2..].parse::<usize>().map_err(|_| bad(format!("bad dtype {d}")))?)?
-                .flat_map(|c| c.chunks_exact(4).map(|u| u32::from_le_bytes(u.try_into().unwrap())).collect::<Vec<_>>())
+                .flat_map(|c| c.as_chunks::<4>().0.iter().map(|u| u32::from_le_bytes(*u)).collect::<Vec<_>>())
                 .take_while(|&u| u != 0)
                 .map(|u| char::from_u32(u).unwrap_or('\u{fffd}'))
                 .collect();

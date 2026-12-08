@@ -13,7 +13,7 @@ use crate::sim::{ACT_DIM, Cfg, Level, OBS_DIM, Outcome, Rocket};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use web_time::Instant;
 
 pub const PASS_RATE: [f64; 14] = [0.7, 0.7, 0.7, 0.7, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.5, 0.5, 0.5];
 pub const PASS_WINDOW: usize = 150;
@@ -58,6 +58,20 @@ impl Options {
             method: Method::parse(o["method"].as_str().unwrap_or("ppo")),
             focus_level: o["focus_level"].as_u64().unwrap_or(0) as usize,
             sandbox,
+        })
+    }
+
+    /// The dict from_json reads (the web page sends options to its training worker this way).
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "map_size": self.cfg.map,
+            "max_steps": self.cfg.max_steps,
+            "random_spawn": self.cfg.random_spawn,
+            "engine_failures": self.cfg.failures,
+            "surprises": self.cfg.surprises,
+            "method": (["ppo", "es", "sac"][self.method as usize]),
+            "focus_level": self.focus_level,
+            "sandbox": self.sandbox,
         })
     }
 }
@@ -323,7 +337,7 @@ pub struct Trainer {
     pub window: usize,
     pub sps: f64,
     workers: Vec<EnvSet>,
-    lock: Option<std::fs::File>,
+    lock: Option<brain::Lock>,
     pub good: Option<(Vec<Tensor>, f64, usize)>, // weights, exam score and level of the last brain that passed the exam
     pub put_backs: u32,                          // put-backs in a row since the last good brain was set
     good_std: Option<Tensor>,                    // SAC's noise level with the last good brain
@@ -341,14 +355,14 @@ impl Trainer {
         opts: Options,
         log: Box<dyn FnMut(String) + Send>,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(brain_dir.join("checkpoints"))?;
+        crate::files::create_dir_all(&brain_dir.join("checkpoints"))?;
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
         // ES and SAC fly one big batch in one thread
         let n_workers = if opts.method == Method::Ppo { n_workers.unwrap_or((cpus - 1).clamp(1, 32)) } else { 1 };
         // split one fixed-size learning round across the workers instead of growing it with them
         let envs_per_worker = (BATCH_TARGET.div_ceil(n_workers * ROLLOUT_STEPS)).max(2);
         let seed = seed.unwrap_or_else(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 100_000
+            web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 100_000
         });
         brain::check_brain(brain_dir)?;
         let agent = Agent::new(OBS_DIM, ACT_DIM, &brain::brain_shape(brain_dir), &mut Rng::new(seed));
@@ -385,7 +399,7 @@ impl Trainer {
             Method::Sac => {
                 let mut sac = Sac::new(&t.agent, Rng::new(seed), CPU_SETUP, seed);
                 let (path, steps) = (t.sac_path(), t.get("timesteps"));
-                let why = if path.exists() { sac.load(&path, steps) } else { String::new() };
+                let why = if crate::files::exists(&path) { sac.load(&path, steps) } else { String::new() };
                 if !why.is_empty() {
                     (t.log)(format!(
                         "SAC's saved critics couldn't be used ({why}), so they start fresh. The brain itself is kept."
@@ -430,9 +444,9 @@ impl Trainer {
 
     fn load(&mut self) -> std::io::Result<()> {
         let (st, pj) = (self.brain.join("state.npz"), self.brain.join("progress.json"));
-        if st.exists() && pj.exists() {
+        if crate::files::exists(&st) && crate::files::exists(&pj) {
             self.agent.load_state(&npz::read(&st)?).map_err(std::io::Error::other)?;
-            let p: Value = serde_json::from_str(&std::fs::read_to_string(pj)?).map_err(std::io::Error::other)?;
+            let p: Value = serde_json::from_str(&crate::files::read_to_string(&pj)?).map_err(std::io::Error::other)?;
             for (k, v) in p.as_object().cloned().unwrap_or_default() {
                 self.progress.insert(k, v);
             }
@@ -511,17 +525,16 @@ impl Trainer {
     fn collect(&mut self) -> (Batch, Vec<(usize, Outcome)>) {
         let (level, rates) = (self.level(), self.rate_map());
         let agent = &self.agent;
-        let parts: Vec<_> = std::thread::scope(|s| {
-            let hs: Vec<_> = self
-                .workers
-                .iter_mut()
-                .map(|w| {
-                    (w.max_level, w.rates) = (level, rates.clone());
-                    s.spawn(move || w.rollout(agent, ROLLOUT_STEPS))
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+        type Job<'a> = Box<dyn FnOnce() -> (Batch, Vec<(usize, Outcome)>) + Send + 'a>;
+        let jobs: Vec<Job> = self
+            .workers
+            .iter_mut()
+            .map(|w| {
+                (w.max_level, w.rates) = (level, rates.clone());
+                Box::new(move || w.rollout(agent, ROLLOUT_STEPS)) as Job
+            })
+            .collect();
+        let parts = crate::run_all(jobs);
         let mut eps = vec![];
         let mut batches = vec![];
         for (b, e) in parts {
@@ -698,7 +711,7 @@ pub fn resize_brain(dir: &Path, hidden: &[usize], seed: u64) -> std::io::Result<
         return Ok("same");
     }
     let state = dir.join("state.npz");
-    if !(state.exists() && crate::nn::can_grow(&old, hidden)) {
+    if !(crate::files::exists(&state) && crate::nn::can_grow(&old, hidden)) {
         brain::reset_brain(dir);
         brain::save_shape(dir, hidden)?;
         return Ok("reset");

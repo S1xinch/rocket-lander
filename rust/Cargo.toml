@@ -1,3 +1,9 @@
 [workspace]
 members = ["rl-core", "app"]
 resolver = "3"
+
+# The web page (web/build.sh): smaller download, same speed.
+[profile.web]
+inherits = "release"
+lto = true
+codegen-units = 1

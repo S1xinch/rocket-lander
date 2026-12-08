@@ -8,11 +8,11 @@ use crate::theme::{self, Theme};
 use crate::training::{Msg, Training};
 use crate::view::{Drawer, Flyer, View, font, stars};
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use rl_core::brain;
 use rl_core::levels::{LEVEL_NAMES, Rng, TOP_LEVEL, make_level, respawn};
 use rl_core::route::RouteMap;
 use rl_core::sim::{Cfg, DT, Level, Outcome, Rocket, WORLDS};
 use rl_core::trainer::{Method, Options, PASS_RATE, commas};
+use rl_core::{brain, files};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -114,8 +114,7 @@ impl App {
         let cfg = Settings::load();
         let brain_dir = settings::brain_dir();
         let ok = brain::check_brain(&brain_dir).unwrap_or(true);
-        let seed =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let t = theme::get(cfg.flag("dark"));
         let mut app = App {
             t,
@@ -187,15 +186,12 @@ impl App {
     // ------------------------------------------------------------ brain + training
     fn reload_brain(&mut self) {
         let path = self.brain.join("policy.npz");
-        self.policy = if path.exists() {
+        self.policy = if files::exists(&path) {
             Policy::load(&path).unwrap_or_else(|_| Policy::untrained(&brain::brain_shape(&self.brain)))
         } else {
             Policy::untrained(&brain::brain_shape(&self.brain))
         };
-        self.ckpts = std::fs::read_dir(self.brain.join("checkpoints"))
-            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "npz")).collect())
-            .unwrap_or_default();
-        self.ckpts.sort();
+        self.ckpts = brain::checkpoints(&self.brain);
     }
 
     fn meta(&self) -> Value {

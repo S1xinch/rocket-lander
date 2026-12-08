@@ -1,6 +1,8 @@
-//! Rocket Lander desktop app (eframe + wgpu). `--selftest <prefix>` saves a screenshot of each tab and quits.
+//! Rocket Lander (eframe + wgpu): a desktop app, and the same app as a web page (web.rs).
+//! `--selftest <prefix>` saves a screenshot of each tab and quits.
 
 mod app;
+mod background;
 mod brainview;
 mod creaturesview;
 mod policy;
@@ -9,20 +11,48 @@ mod style;
 mod theme;
 mod training;
 mod view;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use eframe::egui;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 
 struct Shell {
     app: app::App,
+    #[cfg(not(target_arch = "wasm32"))]
     selftest: Option<(String, usize, u32)>, // file prefix, tab index, frames waited on it
+    #[cfg(not(target_arch = "wasm32"))]
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+    #[cfg(target_arch = "wasm32")]
+    open_tab: Option<usize>, // the page's #selftest=N address opens that selftest tab, for browser tests
 }
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        web::fit(ui.ctx());
+        #[cfg(target_arch = "wasm32")]
+        if let Some(i) = self.open_tab.take().filter(|&i| i < app::SELFTEST.len()) {
+            self.app.selftest_tab(i, ui.ctx());
+        }
         self.app.frame(ui);
-        let ctx = ui.ctx().clone();
+        #[cfg(target_arch = "wasm32")]
+        web::store_changes();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.selftest(ui.ctx());
+    }
+
+    fn on_exit(&mut self) {
+        self.app.shutdown();
+        #[cfg(target_arch = "wasm32")]
+        web::store_changes();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Shell {
+    fn selftest(&mut self, ctx: &egui::Context) {
         let Some((prefix, tab, waited)) = &mut self.selftest else { return };
         if *tab >= app::SELFTEST.len() {
             return; // closing
@@ -43,18 +73,15 @@ impl eframe::App for Shell {
         }
         *waited += 1;
         if *waited == 1 {
-            self.app.selftest_tab(*tab, &ctx);
+            self.app.selftest_tab(*tab, ctx);
         } else if *waited == 90 {
             let shot = self.shot.clone();
             ctx.request_screenshot(move |img| *shot.lock().unwrap() = Some(img));
         }
     }
-
-    fn on_exit(&mut self) {
-        self.app.shutdown();
-    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A plain uncompressed-deflate PNG writer, so the selftest needs no image crate.
 fn save_png(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
     use flate2::{Compression, write::ZlibEncoder};
@@ -84,6 +111,14 @@ fn save_png(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    if web_sys::window().is_some() {
+        wasm_bindgen_futures::spawn_local(web::start()); // not in worker.js, which only runs jobs
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let selftest = args

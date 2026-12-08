@@ -135,34 +135,32 @@ impl Es {
         for _ in 0..=envs.rockets[0].cfg.flight_steps() {
             let rockets = &mut envs.rockets[..n];
             let chunk = n.div_ceil(threads);
-            let rews: Vec<f64> = std::thread::scope(|s| {
-                let hs: Vec<_> = rockets
-                    .chunks_mut(chunk)
-                    .enumerate()
-                    .map(|(c, rs)| {
-                        let (nudged, shapes) = (&nudged, &shapes);
-                        s.spawn(move || {
-                            rs.iter_mut()
-                                .enumerate()
-                                .map(|(k, r)| {
-                                    let j = c * chunk + k;
-                                    let w: Vec<&[f32]> = nudged
-                                        .iter()
-                                        .zip(shapes)
-                                        .map(|(v, sh)| {
-                                            let size: usize = sh.iter().product();
-                                            &v[j * size..(j + 1) * size]
-                                        })
-                                        .collect();
-                                    let a = act_one(&w, shapes, &r.observe());
-                                    r.step([a[0] as f64, a[1] as f64, a[2] as f64])
-                                })
-                                .collect::<Vec<f64>>()
-                        })
-                    })
-                    .collect();
-                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-            });
+            let jobs: Vec<Box<dyn FnOnce() -> Vec<f64> + Send>> = rockets
+                .chunks_mut(chunk)
+                .enumerate()
+                .map(|(c, rs)| {
+                    let (nudged, shapes) = (&nudged, &shapes);
+                    Box::new(move || {
+                        rs.iter_mut()
+                            .enumerate()
+                            .map(|(k, r)| {
+                                let j = c * chunk + k;
+                                let w: Vec<&[f32]> = nudged
+                                    .iter()
+                                    .zip(shapes)
+                                    .map(|(v, sh)| {
+                                        let size: usize = sh.iter().product();
+                                        &v[j * size..(j + 1) * size]
+                                    })
+                                    .collect();
+                                let a = act_one(&w, shapes, &r.observe());
+                                r.step([a[0] as f64, a[1] as f64, a[2] as f64])
+                            })
+                            .collect::<Vec<f64>>()
+                    }) as Box<dyn FnOnce() -> Vec<f64> + Send>
+                })
+                .collect();
+            let rews: Vec<f64> = crate::run_all(jobs).into_iter().flatten().collect();
             steps += alive.iter().filter(|&&a| a).count() as u64;
             for i in 0..n {
                 if alive[i] {

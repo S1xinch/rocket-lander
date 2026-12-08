@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="Rocket Lander: teach a rocket to land with reinforcement learning, right in your browser.">
+<title>Rocket Lander</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f4efe6; color: #2b2622;
+    font: 16px/1.5 system-ui, sans-serif; touch-action: none; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; }
+  #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 4px; text-align: center; padding: 24px; }
+  #loading a { color: inherit; }
+</style>
+</head>
+<body>
+<canvas id="app"></canvas>
+<div id="loading">
+  <p>Loading Rocket Lander...</p>
+  <p><small>Your brains and creatures stay in this browser. <a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a></small></p>
+  <noscript>Rocket Lander needs JavaScript.</noscript>
+</div>
+<script>
+// Browser storage for the app's files (rl-core files.rs): one IndexedDB store, path -> bytes.
+window.rlStore = (() => {
+  const db = new Promise((ok, fail) => {
+    const r = indexedDB.open("rocket-lander", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("files");
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => fail(r.error);
+  });
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  return {
+    async load() {
+      const d = await db;
+      return new Promise((ok, fail) => {
+        const out = [];
+        const req = d.transaction("files").objectStore("files").openCursor();
+        req.onsuccess = () => {
+          const c = req.result;
+          if (c) { out.push([c.key, c.value]); c.continue(); } else ok(out);
+        };
+        req.onerror = () => fail(req.error);
+      });
+    },
+    put(path, bytes) {
+      db.then(d => {
+        const s = d.transaction("files", "readwrite").objectStore("files");
+        if (bytes) s.put(bytes, path); else s.delete(path);
+      });
+    },
+  };
+})();
+</script>
+<script type="module">
+import init from "./rocket-lander.js";
+init().catch(e => {
+  document.getElementById("loading").firstElementChild.textContent = "Rocket Lander couldn't start: " + e;
+});
+</script>
+</body>
+</html>

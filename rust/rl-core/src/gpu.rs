@@ -20,6 +20,7 @@ pub struct Learner {
     pipes: [wgpu::ComputePipeline; 5], // gemm, colsum, gather, ppo_loss, grad_norm + adam below
     adam: wgpu::ComputePipeline,
     error: Arc<Mutex<Option<String>>>,
+    arena: Mutex<Option<wgpu::Buffer>>, // kept from round to round; replaced only when it is too small
     pub name: String,
 }
 
@@ -78,7 +79,7 @@ impl Rec {
         let flags = ta as u32 | (tb as u32) << 1 | epi << 2;
         let u = [m, n, k, 0, a, b, c, aux].map(|v| v as u32);
         let u = [u[0], u[1], u[2], flags, u[4], u[5], u[6], u[7]];
-        self.push(Pipe::Gemm, &u, [1.0, beta, 0.0, 0.0], (n.div_ceil(16) as u32, m.div_ceil(16) as u32));
+        self.push(Pipe::Gemm, &u, [1.0, beta, 0.0, 0.0], (n.div_ceil(64) as u32, m.div_ceil(64) as u32));
     }
 
     fn colsum(&mut self, rows: usize, cols: usize, stride: usize, src: usize, dst: usize, beta: f32) {
@@ -245,7 +246,7 @@ impl Learner {
         let pipes = ["gemm", "colsum", "gather", "ppo_loss", "grad_norm"].map(pipe);
         let adam = pipe("adam");
         let name = format!("{} ({:?})", info.name, info.backend);
-        let learner = Learner { device, queue, layout, pipes, adam, error, name };
+        let learner = Learner { device, queue, layout, pipes, adam, error, arena: Mutex::new(None), name };
         learner.check()?;
         Ok(learner)
     }
@@ -361,13 +362,18 @@ impl Learner {
         let widest = *actor.sizes.iter().chain(&critic.sizes).max().unwrap();
         let (g1, g2) = (ar.take(mb * widest), ar.take(mb * widest));
 
-        let arena = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arena"),
-            size: (ar.0 * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let put = |at: usize, data: &[f32]| self.queue.write_buffer(&arena, (at * 4) as u64, &f32_bytes(data));
+        let size = (ar.0 * 4) as u64;
+        let mut kept = self.arena.lock().unwrap();
+        if kept.as_ref().is_none_or(|b| b.size() < size) {
+            *kept = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("arena"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        let arena = kept.as_ref().unwrap();
+        let put = |at: usize, data: &[f32]| self.queue.write_buffer(arena, (at * 4) as u64, &f32_bytes(data));
         let flat = |ts: &[Tensor]| ts.iter().flat_map(|t| t.data.iter().copied()).collect::<Vec<f32>>();
         put(p, &flat(&agent.params));
         put(m, &flat(&agent.opt.m));
@@ -464,8 +470,8 @@ impl Learner {
                 u.extend(consts);
                 r.push(Pipe::Adam, &u, [opt.lr as f32, bc1, bc2, 0.0], groups_1d(total));
             }
-            self.submit(&arena, &r)?;
-            let sums = self.read(&arena, stats_at, n_mb * STATS)?;
+            self.submit(arena, &r)?;
+            let sums = self.read(arena, stats_at, n_mb * STATS)?;
             let mut kl = 0.0;
             for (k, s) in sums.chunks(STATS).enumerate() {
                 let b = perm.chunks(mb).nth(k).unwrap().len() as f64;
@@ -484,9 +490,9 @@ impl Learner {
                 break; // moved far enough; stop before overshooting (Agent::update without target_kl)
             }
         }
-        let back = self.read(&arena, p, total)?;
-        let back_m = self.read(&arena, m, total)?;
-        let back_v = self.read(&arena, v, total)?;
+        // weights, gradients and Adam state sit next to each other: one read brings them all back
+        let all = self.read(arena, p, v + total - p)?;
+        let (back, back_m, back_v) = (&all[..total], &all[m - p..m - p + total], &all[v - p..]);
         let mut at = 0;
         for ((pt, mt), vt) in agent.params.iter_mut().zip(&mut agent.opt.m).zip(&mut agent.opt.v) {
             let k = pt.data.len();

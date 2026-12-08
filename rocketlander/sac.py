@@ -9,11 +9,18 @@ keeping some randomness, whose amount tunes itself.
 It trains the same actor network PPO and ES do. Its own noise level, critics and temperature are
 kept in sac.npz next to the brain.
 
+Handing over a brain another method trained: fresh critics only know the few flights in memory, and
+following their guesses wrecked a brain that landed 86% of the time down to 0% within a couple of rounds
+(it came back about 150 rounds later). So until the critics have caught up they learn alone, and then the
+brain is held close to how it flew when SAC took over (the TD3+BC pull), a hold that fades out over HANDOVER
+learning steps. Critics saved after another method trained the brain are out of date, so they do the same.
+
 shortcut: actions are clipped to [-1, 1] rather than squashed with tanh, so the actor keeps PPO's
 format and saved brains fly the same in the app. A small penalty keeps its outputs inside the range.
 """
 from __future__ import annotations
 
+import copy
 
 import numpy as np
 
@@ -29,6 +36,8 @@ LR_ALPHA = 1e-3       # the temperature has to travel a long way, so it gets a f
 BOUND = 1.0           # penalty for actor outputs outside [-1, 1], where clipping hides them from the critics
 WARMUP = 10_000       # steps in memory before learning starts
 CRITIC_WARMUP = 5_000 # fresh critics learn alone this many steps first, so they can't wreck a brain that already flies
+HANDOVER = 20_000     # learning steps over which the hold on the handed-over brain fades out
+HOLD = 2.5            # TD3+BC's balance between the critics' advice and flying as before
 TARGET_ENTROPY = -float(ACT_DIM)
 
 
@@ -54,19 +63,28 @@ class SAC:
         self.mem = {"obs": f(OBS_DIM), "act": f(ACT_DIM), "rew": f(), "next": f(OBS_DIM), "done": f()}
         self.size = self.ptr = 0
         self.obs = None
-        self.actor_wait = CRITIC_WARMUP      # set to 0 when saved critics are loaded
+        self.take_over()
+
+    def take_over(self):
+        """Critics that don't know this brain yet: they learn alone, then the brain is held close to how it flies now."""
+        self.actor_wait = CRITIC_WARMUP
+        self.anchor, self.hold = copy.copy(self.actor), HANDOVER
+        self.anchor.params = [p.copy() for p in self.actor.params]
 
     # ---------------------------------------------------------------- saving
-    def state(self):
+    def state(self, steps=0):
         d = {f"q{k}_{i}": to_host(p) for k, q in enumerate(self.q + self.q_slow) for i, p in enumerate(q.params)}
         d["log_std"], d["log_alpha"] = to_host(self.log_std), to_host(self.log_alpha)
+        d["steps"] = np.array(steps)
         return d
 
-    def save(self, path):
-        save_npz(path, self.state())
+    def save(self, path, steps=0):
+        """steps: the brain's training steps so far, so loading can tell if another method trained it since."""
+        save_npz(path, self.state(steps))
 
-    def load(self, path):
-        """Pick up the critics from last time. Returns "" if it worked, else why not (and keeps fresh ones)."""
+    def load(self, path, steps=0):
+        """Pick up the critics from last time. Returns "" if it worked, else why not (and keeps fresh ones).
+        If the brain has trained since (another method), the critics are kept but treated as new."""
         xp = self.xp
         try:
             with np.load(path) as d:
@@ -79,7 +97,9 @@ class SAC:
                     p[...] = xp.asarray(v)
                 self.log_std[...] = xp.asarray(d["log_std"])
                 self.log_alpha[...] = xp.asarray(d["log_alpha"])
-            self.actor_wait = 0
+                current = "steps" in d and int(d["steps"]) == steps
+            if current:
+                self.actor_wait, self.anchor, self.hold = 0, None, 0
             return ""
         except Exception as e:      # a damaged file just means fresh critics
             return f"{type(e).__name__}: {e}"
@@ -166,6 +186,13 @@ class SAC:
         d_a = -(g1 + g2)[:, OBS_DIM:] * inside
         out = xp.maximum(xp.abs(mu) - 1, 0)
         d_mu = d_a + 2 * BOUND * out * xp.sign(mu) / B
+        if self.hold > 0:
+            mu0, _ = self.anchor.forward(obs)
+            pull = float(xp.abs(xp.minimum(q1, q2)).mean()) / HOLD * self.hold / HANDOVER
+            d_mu = d_mu + 2 * pull * (mu - mu0) / B
+            self.hold -= 1
+            if self.hold == 0:
+                self.anchor = None
         d_log_std = (d_a * noise * std).sum(0) - alpha
         self.opt_actor.step(self.actor.params + [self.log_std], self.actor.backward(a_acts, d_mu) + [d_log_std])
         xp.clip(self.log_std, -5.0, 0.5, out=self.log_std)

@@ -20,7 +20,7 @@ from .levels import LEVEL_NAMES, make_level, respawn, set_engine_failures, set_r
 from .ppo import DEFAULT_HIDDEN, GAMMA, Agent, can_grow, gae, grow_mlp
 from . import mlxlearn
 from .backend import get_xp, gpu_status, gpu_works, save_json, save_npz, to_host
-from .batch import RESULT_NAMES, TIMEOUT, BatchSim
+from .batch import LANDED, RESULT_NAMES, TIMEOUT, BatchSim
 from .es import CLEAN, ES
 from .sac import SAC
 from . import levels, sim
@@ -47,6 +47,9 @@ SAC_SETUP = {"cpu": dict(envs=16, steps=32, updates=128, batch=256, memory=300_0
 POOL_SIZE = 64            # ready-made layouts kept per level, each with its route map built
 POOL_REFRESH = 0.1        # chance a new rocket gets a brand-new layout instead of a pooled one
 CKPT_EVERY = 100_000
+EXAM_ROCKETS = 128        # the guard's test flight: this many rockets, one flight each, on the same layouts every time
+WORSE = 0.25              # an exam score this far below the last good brain's means the brain got damaged
+SLIP = 0.1                # within this of the last good score, the brain becomes the new last good one
 MLX_TRIAL_CPU_ROUND = 2   # on a Mac, learning round 2 runs on the CPU and round 3 on the GPU, to compare speeds
 FOCUS_SHARE = 0.8         # drilling one level: the rest of the flights keep the other levels from being forgotten
 WEAK_FLOOR = 0.05         # a mastered level still gets a little practice
@@ -217,9 +220,12 @@ class Trainer:
         elif self.method == "sac":
             setup = SAC_SETUP[device]
             self.sac = SAC(self.agent, rng, setup["memory"], setup["batch"], setup["updates"], seed=self.seed)
-            why = self.sac.load(self.sac_path()) if os.path.exists(self.sac_path()) else ""
+            why = self.sac.load(self.sac_path(), self.progress["timesteps"]) if os.path.exists(self.sac_path()) else ""
             if why:
                 log(f"SAC's saved critics couldn't be used ({why}), so they start fresh. The brain itself is kept.")
+            if self.sac.hold and self.progress["timesteps"]:
+                log("SAC is taking over this brain: its critics learn first, then it keeps the brain close to how it"
+                    " flies now while it takes over.")
         self.learner = None       # on an Apple Silicon Mac the learning maths runs on its GPU with MLX
         if device == "cpu" and mlx and self.method == "ppo":
             ok, why = mlxlearn.available()
@@ -238,6 +244,7 @@ class Trainer:
         self.workers = []
         self.local_envs = None
         self.sps = 0.0
+        self.good = None          # (weights, exam score, level) of the last brain that passed the guard's exam
 
     # ---- persistence
     def load(self):
@@ -254,12 +261,12 @@ class Trainer:
 
     def save(self):
         if self.sac:
-            self.sac.save(self.sac_path())
+            self.sac.save(self.sac_path(), self.progress["timesteps"])
         self.progress["hist"] = {str(k): [bool(x) for x in v] for k, v in self.hist.items()}
         save_npz(os.path.join(self.brain, "state.npz"), self.agent.state())
         save_json(os.path.join(self.brain, "progress.json"), self.progress)
         save_shape(self.brain, self.agent.hidden)
-        self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta())
+        self.agent.export_policy(os.path.join(self.brain, "policy.npz"), self.meta(), critic=self.method == "ppo")
 
     def meta(self):
         p = self.progress
@@ -334,6 +341,8 @@ class Trainer:
 
     # ---- one round: fly, learn, maybe level up
     def iterate(self):
+        if self.good is None:      # remember the brain as it came in, before this method touches it
+            self.guard()
         t0 = time.time()
         p = self.progress
         if self.method == "ppo":
@@ -365,8 +374,45 @@ class Trainer:
             self.agent.export_policy(os.path.join(self.brain, "checkpoints",
                                                   f"ckpt_{p['timesteps']:010d}.npz"), self.meta())
         if p["updates"] % 5 == 0 or leveled:
+            self.guard()
             self.save()
         return stats
+
+    # ---- the guard: no learning method gets to wreck a brain that flies
+    def exam(self):
+        """Landing rate of the brain itself (no exploring noise) on fixed layouts of the unlocked levels."""
+        envs = EnvSet(EXAM_ROCKETS, 12345, self.xp)
+        envs.max_level = self.progress["level"]
+        envs.reset_many(range(EXAM_ROCKETS))
+        sim, alive, landed = envs.sim, np.ones(EXAM_ROCKETS, bool), 0
+        while alive.any():
+            mu, _ = self.agent.actor.forward(sim.observe())
+            _, res = sim.step(self.xp.clip(mu, -1, 1))
+            res = to_host(res)
+            ended = alive & (res != 0)
+            landed += int((res[ended] == LANDED).sum())
+            alive &= ~ended
+            done = np.nonzero(res)[0]
+            if len(done):          # finished rockets fly on out of the count, since the batch steps them all
+                envs.reset_many(done)
+        return landed / EXAM_ROCKETS
+
+    def guard_params(self):
+        return self.agent.all_params() + ([self.sac.log_std] if self.sac else [])
+
+    def guard(self):
+        """Put back the last good brain if this one flies much worse on the exam; else maybe make it the last good one.
+        Switching to a method whose fresh parts (SAC's critics) don't know the brain yet could wreck it."""
+        score, level, good = self.exam(), self.progress["level"], self.good
+        if good and level == good[2] and score < good[1] - WORSE:
+            for p, q in zip(self.guard_params(), good[0]):
+                p[...] = q
+            if self.sac:
+                self.sac.take_over()
+            self.log(f"{METHODS[self.method]} was making the brain worse ({score:.0%} landed on the test flight, down"
+                     f" from {good[1]:.0%}), so the last good brain was put back.")
+        elif not good or level != good[2] or score >= good[1] - SLIP:
+            self.good = ([p.copy() for p in self.guard_params()], score, level)
 
     def learn_ppo(self, batch):
         p = self.progress
@@ -596,12 +642,15 @@ def background(brain_dir, cmd_q, out_q, n_workers, device="cpu", method="ppo", o
                 break
             tr.iterate()
             out_q.put({"type": "update", "meta": tr.meta(), "sps": tr.sps, "mlx": bool(tr.learner),
-                       "weights": tr.agent.actor_weights(), "log": msgs[:]})
+                       "weights": tr.agent.actor_weights(), "log": msgs[:],
+                       "critic": tr.agent.critic_weights() if tr.method == "ppo" else None})
             msgs.clear()
     except Exception as e:      # tell the app why, not just that it stopped; the traceback still goes to error.log
         error = f"Stopped by an error: {type(e).__name__}: {e}. Details are in the error log (Settings)."
         raise
     finally:
+        if error is None:
+            tr.guard()
         tr.save()
         tr.stop_workers()
         out_q.put({"type": "stopped", "meta": tr.meta()})

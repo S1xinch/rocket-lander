@@ -1,6 +1,11 @@
-//! Rocket Lander core: the simulator, route maps and level generators, ported from the Python app.
-//! The Python code in rocketlander/ is the reference; tests/parity.rs checks this crate against it.
+//! Rocket Lander core: the simulator, route maps, level generators and learning, ported from the Python app.
+//! The Python code in rocketlander/ is the reference; the tests in tests/ check this crate against it.
 
+pub mod brain;
 pub mod levels;
+pub mod nn;
+pub mod npz;
+pub mod ppo;
 pub mod route;
 pub mod sim;
+pub mod trainer;

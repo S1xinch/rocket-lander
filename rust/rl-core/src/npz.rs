@@ -109,8 +109,9 @@ pub fn read_f64(path: &Path) -> std::io::Result<Wide> {
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
         let name = f.name().map_err(|e| bad(e.to_string()))?.trim_end_matches(".npy").to_string();
-        let mut bytes = vec![];
-        f.read_to_end(&mut bytes)?;
+        // one buffer of the right size: read_to_end re-zeroes its spare room on every read through zip (slow)
+        let mut bytes = vec![0; f.size() as usize];
+        f.read_exact(&mut bytes)?;
         let (descr, shape, data) = npy_parts(&bytes)?;
         let n: usize = shape.iter().product();
         let vals: Vec<f64> = match descr.as_str() {
@@ -130,8 +131,9 @@ pub fn read(path: &Path) -> std::io::Result<Npz> {
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
         let name = f.name().map_err(|e| bad(e.to_string()))?.trim_end_matches(".npy").to_string();
-        let mut bytes = vec![];
-        f.read_to_end(&mut bytes)?;
+        // one buffer of the right size: read_to_end re-zeroes its spare room on every read through zip (slow)
+        let mut bytes = vec![0; f.size() as usize];
+        f.read_exact(&mut bytes)?;
         out.insert(name, parse_npy(&bytes)?);
     }
     Ok(out)

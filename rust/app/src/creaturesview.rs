@@ -67,12 +67,13 @@ fn body_path(d: &Path) -> PathBuf {
     d.join("body.json")
 }
 
-/// One file per task, world and body setting. Earth with a fixed body keeps the pre-v0.8 name.
-fn evo_path(d: &Path, task: &str, world: &str, shape: bool) -> PathBuf {
+/// One file per task, world and body settings. Earth with a fixed body keeps the pre-v0.8 name.
+fn evo_path(d: &Path, task: &str, world: &str, shape: bool, grow: bool) -> PathBuf {
     let extra = format!(
-        "{}{}",
+        "{}{}{}",
         if world == "earth" { String::new() } else { format!("_{world}") },
-        if shape { "_body" } else { "" }
+        if shape { "_body" } else { "" },
+        if grow { "_grow" } else { "" }
     );
     d.join(format!("evolution_{task}{extra}.npz"))
 }
@@ -94,17 +95,19 @@ struct Setup {
     hidden: Vec<usize>,
     world: String,
     shape: bool,
+    grow: bool,
 }
 
 fn load_evolution(d: &Path, s: &Setup) -> Option<Evolution> {
     Evolution::load(
-        &evo_path(d, s.task.key, &s.world, s.shape),
+        &evo_path(d, s.task.key, &s.world, s.shape, s.grow),
         s.body.clone(),
         s.task.clone(),
         s.pop,
         &s.hidden,
         &s.world,
         s.shape,
+        s.grow,
     )
     .ok()
 }
@@ -123,6 +126,8 @@ struct Snapshot {
     best_ever: f64,
     best_genome: Vec<f32>,
     pop: usize,
+    body: Value,      // the body top belongs to: with grow on, no longer the one drawn
+    best_body: Value, // the body best_genome belongs to
 }
 
 fn snapshot(e: &Evolution) -> Snapshot {
@@ -134,6 +139,8 @@ fn snapshot(e: &Evolution) -> Snapshot {
         best_ever: e.best_fit,
         best_genome: e.best_genome.clone(),
         pop: e.pop(),
+        body: e.body.to_json(),
+        best_body: e.best_body.to_json(),
     }
 }
 
@@ -184,16 +191,17 @@ impl Job for Run {
 
 fn begin(d: &Path, s: &Setup, repaint: Box<dyn Fn() + Send>) -> (Receiver<Msg>, Run) {
     let (tx, rx) = channel();
-    let evo = load_evolution(d, s)
-        .unwrap_or_else(|| Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape));
-    let path = evo_path(d, s.task.key, &s.world, s.shape);
+    let evo = load_evolution(d, s).unwrap_or_else(|| {
+        Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape, s.grow)
+    });
+    let path = evo_path(d, s.task.key, &s.world, s.shape, s.grow);
     (rx, Run { evo, path, tx, last_save: Instant::now(), repaint })
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn spec(d: &Path, s: &Setup) -> Value {
     json!({"dir": d, "body": s.body.to_json(), "task": s.task.key, "pop": s.pop, "hidden": s.hidden,
-        "world": s.world, "shape": s.shape})
+        "world": s.world, "shape": s.shape, "grow": s.grow})
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -205,6 +213,7 @@ fn from_spec(v: &Value) -> Option<(PathBuf, Setup)> {
         hidden: v["hidden"].as_array()?.iter().map(|h| h.as_u64().map(|h| h as usize)).collect::<Option<_>>()?,
         world: v["world"].as_str()?.into(),
         shape: v["shape"].as_bool()?,
+        grow: v["grow"].as_bool().unwrap_or(false),
     };
     Some((PathBuf::from(v["dir"].as_str()?), setup))
 }
@@ -410,6 +419,9 @@ impl Creatures {
     fn shape(cfg: &Settings) -> bool {
         cfg.flag("creature_shape")
     }
+    fn grow(cfg: &Settings) -> bool {
+        cfg.flag("creature_grow")
+    }
     fn setup(&self, cfg: &Settings) -> Setup {
         Setup {
             body: self.body.clone(),
@@ -418,6 +430,7 @@ impl Creatures {
             hidden: Self::hidden(cfg),
             world: Self::world(cfg).into(),
             shape: Self::shape(cfg),
+            grow: Self::grow(cfg),
         }
     }
 
@@ -513,7 +526,10 @@ impl Creatures {
         if self.body.problems().is_some() {
             return;
         }
-        let s = self.setup(cfg);
+        let mut s = self.setup(cfg);
+        if let Some(b) = self.info.as_ref().and_then(|i| Body::from_json(&i.body).ok()) {
+            s.body = b; // the body as evolution has grown it
+        }
         let sizes = layer_sizes(&s.body, &s.hidden);
         let width = n_genes(&sizes) + n_shape(&s.body, s.shape);
         let (genomes, fits, g) = match &self.info {
@@ -796,7 +812,7 @@ impl Creatures {
         }
         let s = self.setup(cfg);
         let entry = json!({
-            "name": self.body.name, "body": self.body.to_json(), "task": s.task.key, "world": s.world,
+            "name": self.body.name, "body": info.best_body, "task": s.task.key, "world": s.world,
             "hidden": s.hidden, "genome": info.best_genome, "fitness": info.best_ever, "gen": info.gen_n, "saved": saved,
         });
         self.note = match rl_core::brain::save_json(&path, &entry) {
@@ -826,7 +842,7 @@ impl Creatures {
         self.confirm_reset = false;
         self.stop();
         let s = self.setup(cfg);
-        let _ = files::remove_file(&evo_path(&self.dir, s.task.key, &s.world, s.shape));
+        let _ = files::remove_file(&evo_path(&self.dir, s.task.key, &s.world, s.shape, s.grow));
         self.load_progress(cfg);
     }
 
@@ -1039,6 +1055,20 @@ impl Creatures {
         if flip {
             self.change(cfg, "creature_shape", json!(!shape), ctx);
         }
+        let grow = Self::grow(cfg);
+        let mut flip = false;
+        ui.horizontal(|ui| {
+            ui.set_height(30.0);
+            ui.label(egui::RichText::new("Bones and muscles").color(t.ink));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                flip = ui
+                    .add_sized([82.0, 28.0], crate::app::btn(t, if grow { "Evolve" } else { "Fixed" }, grow))
+                    .clicked();
+            });
+        });
+        if flip {
+            self.change(cfg, "creature_grow", json!(!grow), ctx);
+        }
         ui.add_space(6.0);
         let info = self.info.clone();
         let hist = info.as_ref().map_or(&[][..], |i| &i.history[..]);
@@ -1059,6 +1089,9 @@ impl Creatures {
                 .map_or("-".into(), |i| format!("{:.2} {}", i.best_ever, task.score)),
         );
         stat(ui, "Latest best / average", hist.last().map_or("-".into(), |h| format!("{:.2} / {:.2}", h.0, h.1)));
+        if grow && let Some(b) = info.as_ref().and_then(|i| Body::from_json(&i.body).ok()) {
+            stat(ui, "Body now", format!("{} bones, {} muscles", b.bones.len() + b.wings.len(), b.muscles.len()));
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
         chart(ui.painter(), rect, hist, t);
         if !self.note.is_empty() {

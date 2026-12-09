@@ -60,6 +60,7 @@ RAY_MAX = 12.0
 K_OBS = 4
 GRID = 0.5
 MARGIN_X, MARGIN_Y = 0.8, 1.2
+BLOCK_MARGIN_X, BLOCK_MARGIN_Y = 1.4, 2.0   # blocks get a wider berth than the pad: routes hugging corners clip the legs
 
 SAFE_VX, SAFE_VY, SAFE_ANGLE, SAFE_SPIN = 1.5, 3.0, 0.3, 1.2
 SOFT_BONUS = 40.0          # extra landing reward for touching down slowly, level and without drifting
@@ -217,9 +218,10 @@ class RouteMap:
             solids = solids.copy()
             solids[-1, [0, 2]] = pad_x - level.pad_w / 2, pad_x + level.pad_w / 2
         cost = np.ones((self.ny, self.nx))
-        for x0, y0, x1, y1 in solids:
-            near = ((self.cx > x0 - MARGIN_X) & (self.cx < x1 + MARGIN_X) &
-                    (self.cy > y0 - MARGIN_Y) & (self.cy < y1 + MARGIN_Y))
+        for k, (x0, y0, x1, y1) in enumerate(solids):
+            mx, my = (MARGIN_X, MARGIN_Y) if k == len(solids) - 1 else (BLOCK_MARGIN_X, BLOCK_MARGIN_Y)
+            near = ((self.cx > x0 - mx) & (self.cx < x1 + mx) &
+                    (self.cy > y0 - my) & (self.cy < y1 + my))
             cost[near] = np.maximum(cost[near], 4.0)
             inside = (self.cx > x0) & (self.cx < x1) & (self.cy > y0) & (self.cy < y1)
             cost[inside] = 1000.0

@@ -2,7 +2,9 @@
 //! The numbers must match Python's bit for bit where possible: same sweep order, same running sums,
 //! same rounding for ties, float32 storage, float64 queries.
 
-use crate::sim::{CP_RADIUS, Cfg, GRID, LAND_HEIGHT, Level, MARGIN_X, MARGIN_Y, Rect, pmax, pmin};
+use crate::sim::{
+    BLOCK_MARGIN_X, BLOCK_MARGIN_Y, CP_RADIUS, Cfg, GRID, LAND_HEIGHT, Level, MARGIN_X, MARGIN_Y, Rect, pmax, pmin,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -118,13 +120,15 @@ impl RouteMap {
             (solids[last][0], solids[last][2]) = (pad_x - level.pad_w / 2.0, pad_x + level.pad_w / 2.0);
         }
         let mut cost = vec![1.0f64; ny * nx];
-        for &[x0, y0, x1, y1] in &solids {
+        let pad = solids.len() - 1;
+        for (k, &[x0, y0, x1, y1]) in solids.iter().enumerate() {
+            let (mx, my) = if k == pad { (MARGIN_X, MARGIN_Y) } else { (BLOCK_MARGIN_X, BLOCK_MARGIN_Y) };
             for i in 0..ny {
                 let cy = Self::cy(i);
                 for j in 0..nx {
                     let cx = self.cx(j);
                     let c = &mut cost[i * nx + j];
-                    if cx > x0 - MARGIN_X && cx < x1 + MARGIN_X && cy > y0 - MARGIN_Y && cy < y1 + MARGIN_Y {
+                    if cx > x0 - mx && cx < x1 + mx && cy > y0 - my && cy < y1 + my {
                         *c = c.max(4.0);
                     }
                     if cx > x0 && cx < x1 && cy > y0 && cy < y1 {

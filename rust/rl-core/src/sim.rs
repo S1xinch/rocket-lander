@@ -30,6 +30,9 @@ pub const K_OBS: usize = 4;
 pub const GRID: f64 = 0.5;
 pub const MARGIN_X: f64 = 0.8;
 pub const MARGIN_Y: f64 = 1.2;
+// blocks get a wider berth: at the pad's margins a route hugging a block corner clears the legs by ~5 cm
+pub const BLOCK_MARGIN_X: f64 = 1.4;
+pub const BLOCK_MARGIN_Y: f64 = 2.0;
 
 pub const SAFE_VX: f64 = 1.5;
 pub const SAFE_VY: f64 = 3.0;

@@ -27,6 +27,7 @@ const STEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 pub enum Screen {
     Train,
     Watch,
+    Race,
     Replay,
     Sandbox,
     Brain,
@@ -34,7 +35,7 @@ pub enum Screen {
     Settings,
 }
 
-pub const SELFTEST: [(Screen, bool); 10] = [
+pub const SELFTEST: [(Screen, bool); 12] = [
     (Screen::Train, false),
     (Screen::Watch, false),
     (Screen::Replay, false),
@@ -45,11 +46,14 @@ pub const SELFTEST: [(Screen, bool); 10] = [
     (Screen::Settings, false),
     (Screen::Train, true),
     (Screen::Creatures, true), // a creature's brain in dark mode
+    (Screen::Race, false),
+    (Screen::Race, true),
 ];
 
-const TABS: [(Screen, &str); 7] = [
+const TABS: [(Screen, &str); 8] = [
     (Screen::Train, "Train"),
     (Screen::Watch, "Watch"),
+    (Screen::Race, "Race"),
     (Screen::Replay, "Training Replay"),
     (Screen::Sandbox, "Sandbox"),
     (Screen::Brain, "Brain"),
@@ -91,6 +95,11 @@ pub struct App {
     replay_idx: usize,
     replay_policies: HashMap<usize, Policy>,
     focus_level: usize,
+    race_level_n: usize,
+    race_size: usize,
+    race_lineup: Vec<Option<usize>>, // each lane's checkpoint, None = the brain as it is now
+    race_wins: Vec<usize>,
+    races: usize,
     sandbox_train: Option<Level>,
     sandbox_dirty: bool,
     edit: Option<Level>,
@@ -151,6 +160,11 @@ impl App {
             replay_idx: 0,
             replay_policies: HashMap::new(),
             focus_level: 0,
+            race_level_n: 6,
+            race_size: 4,
+            race_lineup: vec![],
+            race_wins: vec![],
+            races: 0,
             sandbox_train: None,
             sandbox_dirty: false,
             edit: None,
@@ -329,6 +343,7 @@ impl App {
             Screen::Creatures => self.creatures.new_replay(&self.cfg),
             Screen::Watch => self.new_watch_round(),
             Screen::Replay => self.start_replay(),
+            Screen::Race => self.new_race(),
             Screen::Sandbox => self.start_sandbox(),
         }
     }
@@ -505,6 +520,57 @@ impl App {
         }
         let i = self.replay_idx.min(self.ckpts.len().saturating_sub(1));
         self.replay_policies.get(&i).map_or(Value::Null, |p| p.meta.clone())
+    }
+
+    // ------------------------------------------------------------ race
+    /// Snapshots spread evenly over training (oldest first), then the brain as it is now.
+    fn lineup(size: usize, ckpts: usize) -> Vec<Option<usize>> {
+        let rivals = (size - 1).min(ckpts);
+        (0..rivals).map(|j| Some(j * ckpts / rivals)).chain([None]).collect()
+    }
+
+    /// The lanes that won: the fastest landing, all of them on a tie, nobody if nobody landed.
+    fn race_winners(results: &[(bool, i64)]) -> Vec<usize> {
+        let best = results.iter().filter(|r| r.0).map(|r| r.1).min();
+        (0..results.len()).filter(|&i| results[i].0 && Some(results[i].1) == best).collect()
+    }
+
+    /// Every racer flies the same layout from the same start.
+    fn new_race(&mut self) {
+        self.reload_brain();
+        let lineup = Self::lineup(self.race_size, self.ckpts.len());
+        if lineup != self.race_lineup {
+            (self.race_wins, self.race_lineup, self.races) = (vec![0; lineup.len()], lineup, 0);
+            self.replay_policies.clear();
+        }
+        let lineup = self.race_lineup.clone();
+        for &i in lineup.iter().flatten() {
+            self.replay_policy(i);
+        }
+        let (n, base) = (self.race_level_n, self.rng.integers(0, 1 << 30) as u64);
+        let place = |lv: &mut Level, r2: &mut Rng, cfg: &Cfg| {
+            lv.spawn = ((lv.spawn.0 + r2.uniform(-4.0, 4.0) * cfg.map).clamp(2.5, cfg.w() - 2.5), lv.spawn.1);
+            lv.spawn_v = (r2.uniform(-1.5, 1.5), r2.uniform(-2.0, 0.0));
+        };
+        let mut one = self.make_flyers(n, base, &[base + 1], None, place);
+        let first = if one.is_empty() { self.fallback(n, base).remove(0) } else { one.remove(0) };
+        self.flyers = lineup.iter().map(|&c| Flyer::new(first.rocket.clone(), c)).collect();
+        self.level = first.rocket.level;
+        self.round_counted = false;
+        self.round_wait = 0;
+    }
+
+    fn racer_name(&self, lane: usize) -> String {
+        let m = match self.race_lineup[lane] {
+            None => self.meta(),
+            Some(c) => self.replay_policies.get(&c).map_or(Value::Null, |p| p.meta.clone()),
+        };
+        let steps = commas(m["timesteps"].as_u64().unwrap_or(0));
+        if self.race_lineup[lane].is_none() { format!("Now, {steps} steps") } else { format!("At {steps} steps") }
+    }
+
+    fn racer_colors(&self) -> [egui::Color32; 4] {
+        [self.t.accent, self.t.neg, self.t.ok, self.t.ink]
     }
 
     // ------------------------------------------------------------ sandbox
@@ -715,6 +781,23 @@ impl App {
                 }
                 if self.round_wait > 50 {
                     self.new_watch_round();
+                }
+            }
+            Screen::Race => {
+                if !self.round_counted {
+                    self.round_counted = true;
+                    self.races += 1;
+                    let results: Vec<_> = self
+                        .flyers
+                        .iter()
+                        .map(|f| (f.rocket.result == Some(Outcome::Landed), f.rocket.steps))
+                        .collect();
+                    for i in Self::race_winners(&results) {
+                        self.race_wins[i] += 1;
+                    }
+                }
+                if self.round_wait > 75 {
+                    self.new_race();
                 }
             }
             Screen::Replay => {
@@ -1081,7 +1164,15 @@ impl App {
         let d = Drawer { p: ui.painter(), v: self.view, t: self.t, time: ui.input(|i| i.time) };
         let live = self.flyers.iter().find(|f| !f.rocket.done).map(|f| &f.rocket);
         d.world(live.map_or(&self.level, |r| &r.level), live, &self.stars);
-        d.flyers(&self.flyers, self.cfg.flag("trails"), self.cfg.flag("show_rays"));
+        let race = self.screen == Screen::Race;
+        if race {
+            // each racer's trail in its lane colour, always on: the paths are half the show
+            for (f, c) in self.flyers.iter().zip(self.racer_colors()) {
+                let pts: Vec<Pos2> = f.trail.iter().step_by(2).map(|&(x, y)| self.view.w2s(x, y)).collect();
+                d.p.add(egui::Shape::line(pts, Stroke::new(1.5, c.gamma_multiply(0.6))));
+            }
+        }
+        d.flyers(&self.flyers, self.cfg.flag("trails") && !race, self.cfg.flag("show_rays") && !race);
         let m = self.meta();
         let n = |k: &str, m: &Value| commas(m[k].as_u64().unwrap_or(0));
         match self.screen {
@@ -1099,6 +1190,18 @@ impl App {
                 d.counter(
                     &format!("#{}", commas(self.watch_attempts as u64)),
                     &format!("{} landings", commas(self.watch_landed as u64)),
+                    &format!("Level {lv}: {}", LEVEL_NAMES[lv - 1]),
+                );
+            }
+            Screen::Race => {
+                for (i, (f, c)) in self.flyers.iter().zip(self.racer_colors()).enumerate() {
+                    let at = self.view.w2s(f.rocket.x, f.rocket.y) - vec2(0.0, 2.2 * self.view.scale);
+                    d.text(&(i + 1).to_string(), at, font(15.0, "semibold"), c, Align2::CENTER_BOTTOM);
+                }
+                let lv = self.race_level_n;
+                d.counter(
+                    &format!("Race {}", self.races + !self.all_done() as usize),
+                    "First to land wins",
                     &format!("Level {lv}: {}", LEVEL_NAMES[lv - 1]),
                 );
             }
@@ -1160,6 +1263,7 @@ impl App {
         match self.screen {
             Screen::Train => self.train_panel(ui, &ctx),
             Screen::Watch | Screen::Replay => self.levels_panel(ui, &ctx),
+            Screen::Race => self.race_panel(ui),
             Screen::Sandbox => self.sandbox_panel(ui, &ctx),
             Screen::Settings => self.settings_panel(ui),
             Screen::Brain => self.brain_panel(ui),
@@ -1285,24 +1389,15 @@ impl App {
         ui.add_space(10.0);
         self.muted(ui, if watch { "Pick a level:" } else { "Level to replay:" });
         let cur = if watch { self.watch_level_n } else { self.replay_level_n };
-        egui::Grid::new("levels").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            let w = (ui.available_width() - 8.0) / 2.0;
-            for (i, name) in LEVEL_NAMES.iter().enumerate() {
-                let lv = i + 1;
-                if ui.add_sized([w, 32.0], btn(&self.t, format!("{lv}. {name}"), cur == lv)).clicked() {
-                    if watch {
-                        self.watch_level_n = lv;
-                        self.new_watch_round();
-                    } else {
-                        self.replay_level_n = lv;
-                        self.start_replay();
-                    }
-                }
-                if lv % 2 == 0 {
-                    ui.end_row();
-                }
+        if let Some(lv) = self.level_grid(ui, cur) {
+            if watch {
+                self.watch_level_n = lv;
+                self.new_watch_round();
+            } else {
+                self.replay_level_n = lv;
+                self.start_replay();
             }
-        });
+        }
         ui.add_space(8.0);
         if watch {
             if self.button(ui, "New layout", false, 32.0) {
@@ -1323,6 +1418,78 @@ impl App {
             if self.focusing() { "Training on this level (click to stop)" } else { "Train the brain on this level" };
         if self.button(ui, label, self.focusing(), 32.0) {
             self.toggle_focus(ctx);
+        }
+    }
+
+    /// Two columns of level buttons; returns the one clicked.
+    fn level_grid(&self, ui: &mut Ui, cur: usize) -> Option<usize> {
+        let mut picked = None;
+        egui::Grid::new("levels").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            for (i, name) in LEVEL_NAMES.iter().enumerate() {
+                let lv = i + 1;
+                if ui.add_sized([w, 32.0], btn(&self.t, format!("{lv}. {name}"), cur == lv)).clicked() {
+                    picked = Some(lv);
+                }
+                if lv % 2 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+        picked
+    }
+
+    fn race_panel(&mut self, ui: &mut Ui) {
+        self.heading(ui, "Race");
+        self.muted(ui, "Your brain now against snapshots from earlier in its training. Same level, same start.");
+        ui.add_space(6.0);
+        let colors = self.racer_colors();
+        for (i, f) in self.flyers.iter().enumerate() {
+            let r = &f.rocket;
+            let (status, col) = match r.result {
+                None => ("Flying".to_string(), self.t.muted),
+                Some(Outcome::Landed) => (format!("Landed in {:.1} s", r.steps as f64 * DT), self.t.ok),
+                Some(Outcome::Crashed) => ("Crashed".to_string(), self.t.fail),
+                Some(Outcome::Timeout) => ("Ran out of time".to_string(), self.t.muted),
+            };
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(dot, 2.0, colors[i]);
+                ui.label(egui::RichText::new(format!("{}. {}", i + 1, self.racer_name(i))).color(self.t.ink));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(egui::RichText::new(status).color(col));
+                let wins = self.race_wins.get(i).copied().unwrap_or(0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{wins} win{}", if wins == 1 { "" } else { "s" }))
+                            .color(self.t.ink),
+                    );
+                });
+            });
+        }
+        if self.ckpts.is_empty() {
+            self.muted(ui, "No snapshots to race yet. Train for a while and one is saved every 100,000 steps.");
+        } else {
+            self.muted(ui, &format!("{} races so far. Ties count as a win for each.", self.races));
+        }
+        ui.add_space(6.0);
+        let d = self.plus_minus(ui, "Racers", &self.race_size.to_string());
+        if d != 0 {
+            self.race_size = (self.race_size as i64 + d).clamp(2, 4) as usize;
+            self.new_race();
+        }
+        ui.add_space(6.0);
+        self.muted(ui, "Pick a level:");
+        if let Some(lv) = self.level_grid(ui, self.race_level_n) {
+            self.race_level_n = lv;
+            self.race_lineup.clear(); // a new level starts a fresh scoreboard
+            self.new_race();
+        }
+        ui.add_space(8.0);
+        if self.button(ui, "Next race", false, 32.0) {
+            self.new_race();
         }
     }
 
@@ -1583,6 +1750,21 @@ pub fn btn<'a>(t: &Theme, label: impl Into<String>, on: bool) -> egui::Button<'a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn race_lineup_spreads_snapshots_and_ends_with_now() {
+        assert_eq!(App::lineup(4, 0), vec![None]);
+        assert_eq!(App::lineup(4, 2), vec![Some(0), Some(1), None]);
+        assert_eq!(App::lineup(4, 10), vec![Some(0), Some(3), Some(6), None]);
+        assert_eq!(App::lineup(2, 10), vec![Some(0), None]);
+    }
+
+    #[test]
+    fn fastest_landing_wins_and_ties_share() {
+        assert_eq!(App::race_winners(&[(true, 200), (false, 90), (true, 150)]), vec![2]);
+        assert_eq!(App::race_winners(&[(true, 150), (true, 150), (false, 10)]), vec![0, 1]);
+        assert!(App::race_winners(&[(false, 1), (false, 2)]).is_empty());
+    }
 
     #[test]
     fn spawns_inside_or_next_to_a_block_are_left_out() {

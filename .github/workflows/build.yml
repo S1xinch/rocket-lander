@@ -76,7 +76,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: rust/fixtures
-          key: parity-${{ hashFiles('tools/record_parity.py', 'rocketlander/**/*.py', 'legacy/**/*.py') }}
+          key: parity-${{ hashFiles('legacy/**/*.py') }}
       - if: steps.fixtures.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
@@ -86,7 +86,7 @@ jobs:
         working-directory: .
         run: |
           pip install numpy
-          python tools/record_parity.py
+          python legacy/tools/record_parity.py
       - name: A software GPU (lavapipe) so the GPU learner's tests run
         run: sudo apt-get update -q && sudo apt-get install -yq mesa-vulkan-drivers
       - run: cargo fmt --all --check
@@ -130,7 +130,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         working-directory: rust
-        run: cargo build --release -p rocket-lander
+        run: cargo build --release -p rocket-lander -p update-packs
       - name: Unit tests on this system (file locks and swaps behave differently on Windows)
         working-directory: rust
         run: cargo test --release -p rl-core --lib -- ${{ matrix.skip }} && cargo test --release -p rocket-lander

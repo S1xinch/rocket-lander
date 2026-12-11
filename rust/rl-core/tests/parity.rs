@@ -1,5 +1,5 @@
-//! Parity with the Python simulator, from fixtures written by tools/record_parity.py.
-//! Run `python tools/record_parity.py` from the repo root first (CI does).
+//! Parity with the Python simulator, from fixtures written by legacy/tools/record_parity.py.
+//! Run `python legacy/tools/record_parity.py` from the repo root first (CI does).
 
 use rl_core::levels::{Rng, TOP_LEVEL, make_level};
 use rl_core::route::RouteMap;
@@ -15,7 +15,7 @@ fn fixtures() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures"));
     assert!(
         dir.join("flights.json").exists(),
-        "no fixtures in {dir:?}: run `python tools/record_parity.py` from the repo root"
+        "no fixtures in {dir:?}: run `python legacy/tools/record_parity.py` from the repo root"
     );
     dir
 }
@@ -76,7 +76,7 @@ fn clip(v: f64, lo: f64, hi: f64) -> f64 {
     v.max(lo).min(hi)
 }
 
-/// tools/record_parity.py parity_action, the same formula in the same order.
+/// legacy/tools/record_parity.py parity_action, the same formula in the same order.
 fn parity_action(r: &Rocket, flight: u64) -> [f64; 3] {
     let (mode, s) = (flight % 4, r.steps);
     if mode == 0 {

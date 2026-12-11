@@ -1,18 +1,19 @@
 # Rust port
 
-The Rocket Lander port to Rust, milestone by milestone. The Python app in `rocketlander/` is still the one that ships;
-it is also the reference this code is tested against. Plan: https://claude.ai/artifact/73U39eMuSJ2XVES6MeRUMn
+How Rocket Lander moved from Python to Rust, milestone by milestone. The Rust app has shipped since 1.0. The old
+Python app now lives in `legacy/` as the reference this code is tested against. Plan:
+https://claude.ai/artifact/73U39eMuSJ2XVES6MeRUMn
 
 ## Milestone 1: headless simulator (`rl-core`)
 
 `rl-core` holds the rocket physics, rewards, sensors, route maps and the 14 level generators, ported line for line
-from `sim.py` and `levels.py`. Map size, flight limit, surprises, engine failures and random starts travel in a `Cfg`
+from `legacy/rocketlander/sim.py` and `levels.py`. Map size, flight limit, surprises, engine failures and random starts travel in a `Cfg`
 instead of Python's per-process globals.
 
 Run the tests (from the repo root):
 
 ```
-python tools/record_parity.py        # needs numpy; writes rust/fixtures/ (about 55 MB, not committed)
+python legacy/tools/record_parity.py        # needs numpy; writes rust/fixtures/ (about 55 MB, not committed)
 cd rust/rl-core
 cargo test --release -- --nocapture
 cargo run --release --bin rl-bench   # speed
@@ -41,8 +42,8 @@ training a brain that Rust saved.
 
 ```
 cargo run --release --bin rl-train -- --brain mybrain --workers 3 --steps 2000000   # like train.py
-python tools/learning_curve.py --impl rust --seed 1 --out curves/rust-1.json      # learning speed vs Python
-python tools/learning_curve.py --summary curves/*.json
+python legacy/tools/learning_curve.py --impl rust --seed 1 --out curves/rust-1.json      # learning speed vs Python
+python legacy/tools/learning_curve.py --summary curves/*.json
 ```
 
 The tests check the network maths, gradients (with and without the smoothness terms), Adam and GAE against

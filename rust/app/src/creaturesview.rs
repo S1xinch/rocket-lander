@@ -9,7 +9,7 @@ use crate::view::font;
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rl_core::creatures::{
     self as cr, BRAINS, Body, Brain, Evolution, MAX_JOINTS, MIN_LEN, MUSCLE_RANGE, PRESETS, TASK_KEYS, Task, WORLDS,
-    World, input_names, interp, layer_sizes, make_world, n_genes, n_shape, random_genome,
+    World, input_names, interp, layer_sizes, make_world, n_genes, n_muscle, n_shape, random_genome,
 };
 use rl_core::files;
 use rl_core::levels::Rng;
@@ -68,12 +68,13 @@ fn body_path(d: &Path) -> PathBuf {
 }
 
 /// One file per task, world and body settings. Earth with a fixed body keeps the pre-v0.8 name.
-fn evo_path(d: &Path, task: &str, world: &str, shape: bool, grow: bool) -> PathBuf {
+fn evo_path(d: &Path, task: &str, world: &str, shape: bool, (grow, muscle): (bool, bool)) -> PathBuf {
     let extra = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         if world == "earth" { String::new() } else { format!("_{world}") },
         if shape { "_body" } else { "" },
-        if grow { "_grow" } else { "" }
+        if grow { "_grow" } else { "" },
+        if muscle { "_muscle" } else { "" }
     );
     d.join(format!("evolution_{task}{extra}.npz"))
 }
@@ -96,20 +97,18 @@ struct Setup {
     world: String,
     shape: bool,
     grow: bool,
+    muscle: bool,
+}
+
+impl Setup {
+    fn path(&self, d: &Path) -> PathBuf {
+        evo_path(d, self.task.key, &self.world, self.shape, (self.grow, self.muscle))
+    }
 }
 
 fn load_evolution(d: &Path, s: &Setup) -> Option<Evolution> {
-    Evolution::load(
-        &evo_path(d, s.task.key, &s.world, s.shape, s.grow),
-        s.body.clone(),
-        s.task.clone(),
-        s.pop,
-        &s.hidden,
-        &s.world,
-        s.shape,
-        s.grow,
-    )
-    .ok()
+    Evolution::load(&s.path(d), s.body.clone(), s.task.clone(), s.pop, &s.hidden, &s.world, s.shape, (s.grow, s.muscle))
+        .ok()
 }
 
 fn seed() -> u64 {
@@ -192,16 +191,16 @@ impl Job for Run {
 fn begin(d: &Path, s: &Setup, repaint: Box<dyn Fn() + Send>) -> (Receiver<Msg>, Run) {
     let (tx, rx) = channel();
     let evo = load_evolution(d, s).unwrap_or_else(|| {
-        Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape, s.grow)
+        Evolution::new(s.body.clone(), s.task.clone(), s.pop, &s.hidden, seed(), &s.world, s.shape, (s.grow, s.muscle))
     });
-    let path = evo_path(d, s.task.key, &s.world, s.shape, s.grow);
+    let path = s.path(d);
     (rx, Run { evo, path, tx, last_save: Instant::now(), repaint })
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn spec(d: &Path, s: &Setup) -> Value {
     json!({"dir": d, "body": s.body.to_json(), "task": s.task.key, "pop": s.pop, "hidden": s.hidden,
-        "world": s.world, "shape": s.shape, "grow": s.grow})
+        "world": s.world, "shape": s.shape, "grow": s.grow, "muscle": s.muscle})
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -214,6 +213,7 @@ fn from_spec(v: &Value) -> Option<(PathBuf, Setup)> {
         world: v["world"].as_str()?.into(),
         shape: v["shape"].as_bool()?,
         grow: v["grow"].as_bool().unwrap_or(false),
+        muscle: v["muscle"].as_bool().unwrap_or(false),
     };
     Some((PathBuf::from(v["dir"].as_str()?), setup))
 }
@@ -266,6 +266,7 @@ struct GalleryEntry {
     world: String,
     hidden: Vec<usize>,
     genome: Vec<f32>,
+    muscle: bool,
     fitness: f64,
     gen_n: u64,
     path: PathBuf,
@@ -300,6 +301,7 @@ fn gallery(d: &Path) -> Vec<GalleryEntry> {
                 world,
                 hidden,
                 genome,
+                muscle: e["muscle"].as_bool().unwrap_or(false),
                 fitness: e["fitness"].as_f64()?,
                 gen_n: e["gen"].as_u64().unwrap_or(0),
                 path,
@@ -422,6 +424,9 @@ impl Creatures {
     fn grow(cfg: &Settings) -> bool {
         cfg.flag("creature_grow")
     }
+    fn muscle(cfg: &Settings) -> bool {
+        cfg.flag("creature_muscle")
+    }
     fn setup(&self, cfg: &Settings) -> Setup {
         Setup {
             body: self.body.clone(),
@@ -431,6 +436,7 @@ impl Creatures {
             world: Self::world(cfg).into(),
             shape: Self::shape(cfg),
             grow: Self::grow(cfg),
+            muscle: Self::muscle(cfg),
         }
     }
 
@@ -519,7 +525,8 @@ impl Creatures {
                 let (body, task) = (e.body.clone(), cr::task(&e.task).unwrap());
                 let (world, hidden, genome, fit, g) =
                     (e.world.clone(), e.hidden.clone(), e.genome.clone(), e.fitness, e.gen_n);
-                self.replay = Some(Self::make_replay(body, task, &world, &hidden, vec![genome], Some(vec![fit]), g));
+                let r = Self::make_replay(body, task, &world, &hidden, e.muscle, vec![genome], Some(vec![fit]), g);
+                self.replay = Some(r);
             }
             return;
         }
@@ -531,7 +538,7 @@ impl Creatures {
             s.body = b; // the body as evolution has grown it
         }
         let sizes = layer_sizes(&s.body, &s.hidden);
-        let width = n_genes(&sizes) + n_shape(&s.body, s.shape);
+        let width = n_genes(&sizes) + n_shape(&s.body, s.shape) + n_muscle(&s.body, s.muscle);
         let (genomes, fits, g) = match &self.info {
             Some(i) if i.top.first().is_some_and(|g| g.len() == width) => {
                 (i.top.clone(), Some(i.top_fit.clone()), i.gen_n)
@@ -547,19 +554,22 @@ impl Creatures {
                 (gs, None, 0)
             }
         };
-        self.replay = Some(Self::make_replay(s.body, s.task, &s.world, &s.hidden, genomes, fits, g));
+        self.replay = Some(Self::make_replay(s.body, s.task, &s.world, &s.hidden, s.muscle, genomes, fits, g));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_replay(
         body: Body,
         task: Task,
         world: &str,
         hidden: &[usize],
+        muscle: bool,
         genomes: Vec<Vec<f32>>,
         fits: Option<Vec<f64>>,
         gen_n: u64,
     ) -> Replay {
-        let (w, brains) = make_world(&body, &task, &genomes, &layer_sizes(&body, hidden), cr::world_gravity(world));
+        let sizes = layer_sizes(&body, hidden);
+        let (w, brains) = make_world(&body, &task, &genomes, &sizes, cr::world_gravity(world), muscle);
         let place = WORLDS.iter().find(|x| x.0 == world).map_or("Earth", |x| x.1);
         Replay { world: w, brains, fits, gen_n, pause: 0, body, task, place }
     }
@@ -785,15 +795,38 @@ impl Creatures {
         }
     }
 
-    /// Switch task, world, body setting or brain size. Each keeps its own progress; a running evolution moves over.
+    /// Switch task, world, body setting or brain size. Each keeps its own progress, except the world: the creatures
+    /// come along to the new world (what that world had is kept beside as a .bak file). A running evolution moves over.
     fn change(&mut self, cfg: &mut Settings, key: &str, value: Value, ctx: &egui::Context) {
         let was = self.running();
         self.stop();
+        let moved =
+            if key == "creature_world" { self.move_world(cfg, value.as_str().unwrap_or("earth")) } else { None };
         cfg.set(key, value);
         self.load_progress(cfg);
         if was {
             self.start(cfg, ctx);
         }
+        if let Some(note) = moved {
+            self.note = note;
+        }
+    }
+
+    /// Carry this evolution over to another world, so it keeps going there under the new gravity.
+    fn move_world(&self, cfg: &Settings, world: &str) -> Option<String> {
+        let from = self.setup(cfg);
+        let mut e = load_evolution(&self.dir, &from)?;
+        let to = Setup { world: world.into(), ..from };
+        let path = to.path(&self.dir);
+        if files::exists(&path) {
+            let _ = files::rename(&path, &path.with_extension("npz.bak"));
+        }
+        e.world = world.into();
+        let place = WORLDS.iter().find(|w| w.0 == world).map_or(world, |w| w.1);
+        Some(match e.save(&path) {
+            Ok(()) => format!("Your creatures came along to {place}."),
+            Err(err) => format!("Couldn't bring the creatures along: {err}"),
+        })
     }
 
     fn save_best(&mut self, cfg: &Settings) {
@@ -813,7 +846,7 @@ impl Creatures {
         let s = self.setup(cfg);
         let entry = json!({
             "name": self.body.name, "body": info.best_body, "task": s.task.key, "world": s.world,
-            "hidden": s.hidden, "genome": info.best_genome, "fitness": info.best_ever, "gen": info.gen_n, "saved": saved,
+            "hidden": s.hidden, "genome": info.best_genome, "muscle": s.muscle, "fitness": info.best_ever, "gen": info.gen_n, "saved": saved,
         });
         self.note = match rl_core::brain::save_json(&path, &entry) {
             Ok(()) => "Saved the best creature so far to the gallery.".into(),
@@ -842,7 +875,7 @@ impl Creatures {
         self.confirm_reset = false;
         self.stop();
         let s = self.setup(cfg);
-        let _ = files::remove_file(&evo_path(&self.dir, s.task.key, &s.world, s.shape, s.grow));
+        let _ = files::remove_file(&s.path(&self.dir));
         self.load_progress(cfg);
     }
 
@@ -1069,6 +1102,20 @@ impl Creatures {
         if flip {
             self.change(cfg, "creature_grow", json!(!grow), ctx);
         }
+        let muscle = Self::muscle(cfg);
+        let mut flip = false;
+        ui.horizontal(|ui| {
+            ui.set_height(30.0);
+            ui.label(egui::RichText::new("Muscle strength and speed").color(t.ink));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                flip = ui
+                    .add_sized([82.0, 28.0], crate::app::btn(t, if muscle { "Evolve" } else { "Fixed" }, muscle))
+                    .clicked();
+            });
+        });
+        if flip {
+            self.change(cfg, "creature_muscle", json!(!muscle), ctx);
+        }
         ui.add_space(6.0);
         let info = self.info.clone();
         let hist = info.as_ref().map_or(&[][..], |i| &i.history[..]);
@@ -1091,6 +1138,14 @@ impl Creatures {
         stat(ui, "Latest best / average", hist.last().map_or("-".into(), |h| format!("{:.2} / {:.2}", h.0, h.1)));
         if grow && let Some(b) = info.as_ref().and_then(|i| Body::from_json(&i.body).ok()) {
             stat(ui, "Body now", format!("{} bones, {} muscles", b.bones.len() + b.wings.len(), b.muscles.len()));
+        }
+        let traits = info.as_ref().filter(|_| muscle && !hist.is_empty()).and_then(|i| {
+            let b = Body::from_json(&i.best_body).ok()?;
+            cr::muscle_traits(&i.best_genome, &layer_sizes(&b, &Self::hidden(cfg)), true)
+        });
+        if let Some(tr) = traits.filter(|tr| !tr.is_empty()) {
+            let avg = |k: usize| tr.iter().map(|x| x[k]).sum::<f64>() / tr.len() as f64;
+            stat(ui, "Best's muscles", format!("{:.1}x strength, {:.1}x speed", avg(0), avg(1)));
         }
         let (rect, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
         chart(ui.painter(), rect, hist, t);
@@ -1138,7 +1193,18 @@ impl Creatures {
         }
     }
 
-    fn draw_body(&self, p: &egui::Painter, pts: &[Pos2], body: &Body, act: Option<&[f64]>, ghost: bool, t: &Theme) {
+    /// strength: each muscle's evolved strength (1 when muscles don't evolve), drawn as its thickness.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body(
+        &self,
+        p: &egui::Painter,
+        pts: &[Pos2],
+        body: &Body,
+        act: Option<&[f64]>,
+        strength: Option<&[f64]>,
+        ghost: bool,
+        t: &Theme,
+    ) {
         for (i, &[a, c]) in body.muscles.iter().enumerate() {
             let col = if ghost {
                 t.ghost
@@ -1146,7 +1212,8 @@ impl Creatures {
                 let k = act.map_or(0.5, |a| 0.5 - 0.5 * a[i]) as f32; // brighter red when contracting
                 Color32::from_rgb((235.0 - 40.0 * k) as u8, (150.0 - 110.0 * k) as u8, (150.0 - 110.0 * k) as u8)
             };
-            p.line_segment([pts[a], pts[c]], Stroke::new(if ghost { 2.0 } else { 4.0 }, col));
+            let thick = 4.0 * strength.map_or(1.0, |s| s[i]) as f32;
+            p.line_segment([pts[a], pts[c]], Stroke::new(if ghost { 2.0 } else { thick }, col));
         }
         for &[a, c] in &body.bones {
             p.line_segment(
@@ -1201,7 +1268,7 @@ impl Creatures {
             let q = self.s2b(m);
             p.line_segment([pts[s], self.b2s(q[0], q[1])], Stroke::new(1.0, t.accent));
         }
-        self.draw_body(p, &pts, &self.body, None, false, t);
+        self.draw_body(p, &pts, &self.body, None, None, false, t);
         let small = font(14.0, "regular");
         p.text(
             a.min + vec2(16.0, 14.0),
@@ -1275,7 +1342,8 @@ impl Creatures {
         clip.line_segment([start - vec2(0.0, 200.0), start], Stroke::new(1.0, t.accent));
         for i in (0..w.n).rev() {
             let pts: Vec<Pos2> = w.p[i * w.j..(i + 1) * w.j].iter().map(|q| s(q[0], q[1])).collect();
-            self.draw_body(&clip, &pts, &r.body, Some(&w.act[i * w.m..(i + 1) * w.m]), i > 0, t);
+            let (act, strength) = (&w.act[i * w.m..(i + 1) * w.m], &w.strength[i * w.m..(i + 1) * w.m]);
+            self.draw_body(&clip, &pts, &r.body, Some(act), Some(strength), i > 0, t);
         }
         let title = match (&r.fits, self.mode) {
             (Some(f), Mode::Gallery) => {

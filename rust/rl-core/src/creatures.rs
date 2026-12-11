@@ -33,6 +33,14 @@ pub const WING_DRAG: f64 = 3.0; // air push on a wing, per metre of wing, per (m
 pub const WATER_DRAG: f64 = 30.0; // water push on any link, the same way
 pub const BUOYANCY: f64 = 0.95; // under water a joint feels only 5% of gravity
 pub const SHAPE_RANGE: f64 = 0.4; // an evolving body can move each joint up to this far, metres
+// Evolving muscles: each muscle has a strength gene (stiffer, and a higher most it can pull or push) and a twitch
+// gene (follows the brain faster and drags less), each from half to double. Energy runs down two ways: every
+// muscle's upkeep, bigger for strong and fast ones, and effort, how close each muscle works to its limit (so a
+// weak muscle holding up a heavy body tires fast). A creature out of energy is down to TIRED of its strength.
+pub const MUSCLE_MAX: f64 = 300.0; // most force an average evolving muscle can give
+pub const ENERGY: f64 = 6.0; // seconds of an average muscle straining flat out
+pub const UPKEEP: f64 = 0.3; // energy per second an average muscle costs just by being there
+pub const TIRED: f64 = 0.3;
 
 pub fn world_gravity(key: &str) -> f64 {
     WORLDS.iter().find(|w| w.0 == key).map_or(G, |w| w.2)
@@ -379,6 +387,11 @@ pub fn n_shape(body: &Body, shape: bool) -> usize {
     if shape { 2 * body.joints.len() } else { 0 }
 }
 
+/// Genes after those for evolving muscles: strength and twitch per muscle.
+pub fn n_muscle(body: &Body, muscle: bool) -> usize {
+    if muscle { 2 * body.muscles.len() } else { 0 }
+}
+
 pub fn random_genome(sizes: &[usize], rng: &mut Rng) -> Vec<f32> {
     let mut g = Vec::with_capacity(n_genes(sizes));
     for w in sizes.windows(2) {
@@ -437,8 +450,9 @@ impl Brain {
 }
 
 /// The evolved joint offsets in metres for one genome, or None if the body doesn't evolve.
-pub fn offsets(genome: &[f32], sizes: &[usize]) -> Option<Vec<[f64; 2]>> {
-    let g = &genome[n_genes(sizes)..];
+pub fn offsets(genome: &[f32], sizes: &[usize], muscle: bool) -> Option<Vec<[f64; 2]>> {
+    let m = if muscle { 2 * sizes[sizes.len() - 1] } else { 0 };
+    let g = &genome[n_genes(sizes)..genome.len() - m];
     (!g.is_empty()).then(|| {
         g.as_chunks::<2>()
             .0
@@ -446,6 +460,12 @@ pub fn offsets(genome: &[f32], sizes: &[usize]) -> Option<Vec<[f64; 2]>> {
             .map(|c| [SHAPE_RANGE * (c[0] as f64).tanh(), SHAPE_RANGE * (c[1] as f64).tanh()])
             .collect()
     })
+}
+
+/// Each muscle's (strength, twitch), each 0.5..2 times the usual, or None if muscles don't evolve.
+pub fn muscle_traits(genome: &[f32], sizes: &[usize], muscle: bool) -> Option<Vec<[f64; 2]>> {
+    let g = &genome[genome.len() - if muscle { 2 * sizes[sizes.len() - 1] } else { 0 }..];
+    muscle.then(|| g.as_chunks::<2>().0.iter().map(|c| c.map(|x| 2f64.powf((x as f64).tanh()))).collect())
 }
 
 // ---------------------------------------------------------------- the world
@@ -468,7 +488,11 @@ pub struct World {
     water_k: Vec<f64>,
     fluid: bool,
     gslope: Vec<f64>,
-    pub p: Vec<[f64; 2]>, // n x J
+    pub strength: Vec<f64>, // n x M, 1 when muscles don't evolve
+    twitch: Vec<f64>,       // n x M
+    tires: bool,            // muscles evolve, so they use energy
+    pub energy: Vec<f64>,   // n, from ENERGY down to 0
+    pub p: Vec<[f64; 2]>,   // n x J
     pub v: Vec<[f64; 2]>,
     pub act: Vec<f64>,     // n x M
     pub contact: Vec<f64>, // n x J
@@ -483,8 +507,16 @@ pub struct World {
 }
 
 impl World {
-    /// shapes: evolved joint offsets per creature, or None for n copies of the body as drawn.
-    pub fn new(body: &Body, task: &Task, n: usize, gravity: f64, shapes: Option<&[Vec<[f64; 2]>]>) -> World {
+    /// shapes: evolved joint offsets per creature, or None for n copies of the body as drawn. traits: evolved
+    /// (strength, twitch) per muscle per creature, or None for muscles that don't evolve.
+    pub fn new(
+        body: &Body,
+        task: &Task,
+        n: usize,
+        gravity: f64,
+        shapes: Option<&[Vec<[f64; 2]>]>,
+        traits: Option<&[Vec<[f64; 2]>]>,
+    ) -> World {
         let starts = body.start_positions(shapes);
         let links = body.links();
         let (j, m, nb, s) = (body.joints.len(), body.muscles.len(), body.bones.len() + body.wings.len(), links.len());
@@ -513,6 +545,10 @@ impl World {
             k: (0..s).map(|l| if l < nb { BONE_K } else { MUSCLE_K }).collect(),
             c: (0..s).map(|l| if l < nb { BONE_C } else { MUSCLE_C }).collect(),
             gslope: task.xs.windows(2).zip(task.ys.windows(2)).map(|(x, y)| (y[1] - y[0]) / (x[1] - x[0])).collect(),
+            strength: traits.map_or(vec![1.0; n * m], |t| t.iter().flatten().map(|x| x[0]).collect()),
+            twitch: traits.map_or(vec![1.0; n * m], |t| t.iter().flatten().map(|x| x[1]).collect()),
+            tires: traits.is_some(),
+            energy: vec![],
             task: task.clone(),
             gravity,
             p0,
@@ -548,6 +584,7 @@ impl World {
         self.best_rise = vec![0.0; n];
         self.sum_low = vec![0.0; n];
         self.air_dx = vec![0.0; n];
+        self.energy = vec![ENERGY; n];
     }
 
     /// Ground height and slope under x (the slope of the segment that ends at x when x is on a corner).
@@ -599,7 +636,6 @@ impl World {
     /// Advance one brain decision (1/60 s). targets: n x M muscle settings in -1..1.
     pub fn tick(&mut self, targets: &[f64]) {
         let h = TICK / SUBSTEPS as f64;
-        let follow = (MUSCLE_SPEED * h).min(1.0);
         let (j, m, nb, s) = (self.j, self.m, self.nb, self.ia.len());
         let mut d = vec![[0.0; 2]; s];
         let mut ln = vec![0.0; s];
@@ -611,9 +647,16 @@ impl World {
             let act = &mut self.act[i * m..(i + 1) * m];
             let tg = &targets[i * m..(i + 1) * m];
             let rest0 = &self.rest0[i * s..(i + 1) * s];
+            let (strength, twitch) = (&self.strength[i * m..(i + 1) * m], &self.twitch[i * m..(i + 1) * m]);
             for _ in 0..SUBSTEPS {
-                for (a, &t) in act.iter_mut().zip(tg) {
-                    *a += (t - *a) * follow;
+                for ((a, &t), &tw) in act.iter_mut().zip(tg).zip(twitch) {
+                    *a += (t - *a) * (MUSCLE_SPEED * tw * h).min(1.0);
+                }
+                // evolving muscles: the most each can pull, less as energy runs out (unlimited otherwise)
+                let (mut most, mut effort) = (f64::INFINITY, 0.0);
+                if self.tires {
+                    most = MUSCLE_MAX * (TIRED + (1.0 - TIRED) * (self.energy[i] / ENERGY).max(0.0));
+                    effort = UPKEEP * strength.iter().zip(twitch).map(|(s, t)| s * t).sum::<f64>();
                 }
                 acc.iter_mut().for_each(|x| *x = [0.0; 2]);
                 for l in 0..s {
@@ -623,7 +666,16 @@ impl World {
                     let len = (dd[0] * dd[0] + dd[1] * dd[1]).sqrt() + 1e-9;
                     let u = [dd[0] / len, dd[1] / len];
                     let vrel = (v[b][0] - v[a][0]) * u[0] + (v[b][1] - v[a][1]) * u[1];
-                    let f = self.k[l] * (len - rest) + self.c[l] * vrel;
+                    let (mut f, mut c) = (self.k[l] * (len - rest), self.c[l]);
+                    if l >= nb {
+                        let cap = most * strength[l - nb];
+                        f = (f * strength[l - nb]).clamp(-cap, cap); // strong muscles are stiffer too
+                        c /= twitch[l - nb]; // fast muscles drag less against quick moves
+                        if self.tires {
+                            effort += f.abs() / (MUSCLE_MAX * strength[l - nb]);
+                        }
+                    }
+                    let f = f + c * vrel;
                     let fu = [f * u[0], f * u[1]];
                     acc[a][0] += fu[0];
                     acc[a][1] += fu[1];
@@ -636,6 +688,7 @@ impl World {
                     q[0] += h * a[0];
                     q[1] += h * a[1];
                 }
+                self.energy[i] -= h * effort / m as f64;
                 if self.fluid {
                     // air or water pushes back on each link moving sideways (a flat plate: force ~ speed^2), half
                     // on each end joint; written so the push can slow a link to a stop but never reverse it
@@ -777,16 +830,25 @@ pub fn make_world(
     genomes: &[Vec<f32>],
     sizes: &[usize],
     gravity: f64,
+    muscle: bool,
 ) -> (World, Vec<Brain>) {
-    let shapes: Option<Vec<_>> = genomes.iter().map(|g| offsets(g, sizes)).collect();
-    let w = World::new(body, task, genomes.len(), gravity, shapes.as_deref());
+    let shapes: Option<Vec<_>> = genomes.iter().map(|g| offsets(g, sizes, muscle)).collect();
+    let traits: Option<Vec<_>> = genomes.iter().map(|g| muscle_traits(g, sizes, muscle)).collect();
+    let w = World::new(body, task, genomes.len(), gravity, shapes.as_deref(), traits.as_deref());
     (w, genomes.iter().map(|g| Brain::from_genome(g, sizes)).collect())
 }
 
 /// Run every genome's creature through the task, split over threads; fitness per creature.
-pub fn evaluate(body: &Body, task: &Task, genomes: &[Vec<f32>], sizes: &[usize], gravity: f64) -> Vec<f64> {
+pub fn evaluate(
+    body: &Body,
+    task: &Task,
+    genomes: &[Vec<f32>],
+    sizes: &[usize],
+    gravity: f64,
+    muscle: bool,
+) -> Vec<f64> {
     let run = |gs: &[Vec<f32>]| {
-        let (mut w, brains) = make_world(body, task, gs, sizes, gravity);
+        let (mut w, brains) = make_world(body, task, gs, sizes, gravity, muscle);
         while !w.finished() {
             w.think_and_tick(&brains);
         }
@@ -976,8 +1038,15 @@ pub fn pick_spot(b: &Body, spots: &[[usize; 2]], rng: &mut Rng) -> Option<[usize
 
 /// A genome for the grown body from one for the body it grew from: inputs and muscles that carried over keep
 /// their weights, new inputs start ignored and new muscles start with random weights (in tests this found
-/// more than starting them still).
-pub fn regrow_genome(g: &[f32], from: &Body, grown: &Grown, hidden: &[usize], shape: bool, rng: &mut Rng) -> Vec<f32> {
+/// more than starting them still). Body and muscle genes carry over too; new ones start at the usual.
+pub fn regrow_genome(
+    g: &[f32],
+    from: &Body,
+    grown: &Grown,
+    hidden: &[usize],
+    (shape, muscle): (bool, bool),
+    rng: &mut Rng,
+) -> Vec<f32> {
     let (old, new) = (layer_sizes(from, hidden), layer_sizes(&grown.body, hidden));
     let (j0, m0, j) = (from.joints.len(), from.muscles.len(), grown.body.joints.len());
     // inputs in World::observe order: (x, y) per joint, (vx, vy) per joint, contact per joint, muscles, 5 more
@@ -991,7 +1060,8 @@ pub fn regrow_genome(g: &[f32], from: &Body, grown: &Grown, hidden: &[usize], sh
     inputs.extend(grown.muscles.iter().map(|o| o.map(|o| 5 * j0 + o)));
     inputs.extend((0..5).map(|i| Some(5 * j0 + m0 + i)));
     let last = new.len() - 2;
-    let mut out = Vec::with_capacity(n_genes(&new) + n_shape(&grown.body, shape));
+    let width = n_genes(&new) + n_shape(&grown.body, shape) + n_muscle(&grown.body, muscle);
+    let mut out = Vec::with_capacity(width);
     let mut at = 0;
     for li in 0..=last {
         let ((a0, b0), (a, b)) = ((old[li], old[li + 1]), (new[li], new[li + 1]));
@@ -1015,7 +1085,13 @@ pub fn regrow_genome(g: &[f32], from: &Body, grown: &Grown, hidden: &[usize], sh
             out.extend(o.map_or([0.0; 2], |o| [g[at + 2 * o], g[at + 2 * o + 1]]));
         }
     }
-    debug_assert_eq!(out.len(), n_genes(&new) + n_shape(&grown.body, shape));
+    if muscle {
+        let at = at + n_shape(from, shape);
+        for o in &grown.muscles {
+            out.extend(o.map_or([0.0; 2], |o| [g[at + 2 * o], g[at + 2 * o + 1]]));
+        }
+    }
+    debug_assert_eq!(out.len(), width);
     out
 }
 
@@ -1031,7 +1107,8 @@ pub struct Evolution {
     pub hidden: Vec<usize>,
     pub world: String,
     pub shape: bool,
-    pub grow: bool, // bones and muscles can be added, taken away or resized
+    pub grow: bool,   // bones and muscles can be added, taken away or resized
+    pub muscle: bool, // each muscle evolves its strength and twitch
     pub sizes: Vec<usize>,
     pub genomes: Vec<Vec<f32>>,
     pub generation: u64,
@@ -1077,11 +1154,11 @@ impl Evolution {
         seed: u64,
         world: &str,
         shape: bool,
-        grow: bool,
+        (grow, muscle): (bool, bool),
     ) -> Evolution {
         let sizes = layer_sizes(&body, hidden);
         let mut rng = Rng::new(seed);
-        let extra = n_shape(&body, shape);
+        let extra = n_shape(&body, shape) + n_muscle(&body, muscle);
         let genomes: Vec<Vec<f32>> = (0..pop.max(1))
             .map(|_| {
                 let mut g = random_genome(&sizes, &mut rng);
@@ -1101,6 +1178,7 @@ impl Evolution {
             world: world.into(),
             shape,
             grow,
+            muscle,
             sizes,
             genomes,
             generation: 0,
@@ -1146,7 +1224,7 @@ impl Evolution {
         if self.grow && self.trial.is_none() && self.genomes.len() >= 6 {
             self.start_trial();
         }
-        let fit = evaluate(&self.body, &self.task, &self.genomes, &self.sizes, gravity);
+        let fit = evaluate(&self.body, &self.task, &self.genomes, &self.sizes, gravity, self.muscle);
         let order = ranked(&fit);
         let (mut best, mut total, mut count) = (fit[order[0]], fit.iter().sum::<f64>(), fit.len());
         self.top = order.iter().take(TOP).map(|&i| self.genomes[i].clone()).collect();
@@ -1159,7 +1237,7 @@ impl Evolution {
         let genomes = std::mem::take(&mut self.genomes);
         let mut next = self.breed(&genomes, &order, genomes.len());
         if let Some(mut t) = self.trial.take() {
-            let tf = evaluate(&t.grown.body, &self.task, &t.genomes, &t.sizes, gravity);
+            let tf = evaluate(&t.grown.body, &self.task, &t.genomes, &t.sizes, gravity, self.muscle);
             let to = ranked(&tf);
             (best, total, count) = (best.max(tf[to[0]]), total + tf.iter().sum::<f64>(), count + tf.len());
             if tf[to[0]] > self.best_fit {
@@ -1179,7 +1257,7 @@ impl Evolution {
                 let old = std::mem::replace(&mut self.body, t.grown.body.clone());
                 let moved: Vec<Vec<f32>> = next
                     .iter()
-                    .map(|g| regrow_genome(g, &old, &t.grown, &self.hidden, self.shape, &mut self.rng))
+                    .map(|g| regrow_genome(g, &old, &t.grown, &self.hidden, (self.shape, self.muscle), &mut self.rng))
                     .collect();
                 next = bred.into_iter().chain(moved).collect();
                 self.sizes = t.sizes;
@@ -1200,7 +1278,7 @@ impl Evolution {
         let taken: Vec<Vec<f32>> = self.genomes.split_off(self.genomes.len() - n);
         let genomes = taken
             .iter()
-            .map(|g| regrow_genome(g, &self.body, &grown, &self.hidden, self.shape, &mut self.rng))
+            .map(|g| regrow_genome(g, &self.body, &grown, &self.hidden, (self.shape, self.muscle), &mut self.rng))
             .collect();
         self.trial = Some(Trial { sizes: layer_sizes(&grown.body, &self.hidden), grown, genomes, gens: 0 });
     }
@@ -1275,6 +1353,9 @@ impl Evolution {
             d.insert("grown_body".into(), Array::Str(self.body.to_json().to_string()));
             d.insert("best_body".into(), Array::Str(self.best_body.to_json().to_string()));
         }
+        if self.muscle {
+            d.insert("muscle".into(), Array::I64(vec![], vec![1])); // likewise only in muscle saves
+        }
         npz::write(path, &d)
     }
 
@@ -1288,7 +1369,7 @@ impl Evolution {
         hidden: &[usize],
         world: &str,
         shape: bool,
-        grow: bool,
+        (grow, muscle): (bool, bool),
     ) -> Result<Evolution, String> {
         let d = npz::read(path).map_err(|e| e.to_string())?;
         let text = |k: &str| match d.get(k) {
@@ -1302,7 +1383,8 @@ impl Evolution {
         let saved_world = text("world").unwrap_or("earth".into()); // saves from before v0.8
         let saved_shape = d.get("shape").and_then(Array::int).unwrap_or(0) != 0;
         let saved_grow = d.get("grow").and_then(Array::int).unwrap_or(0) != 0;
-        if saved_world != world || saved_shape != shape || saved_grow != grow {
+        let saved_muscle = d.get("muscle").and_then(Array::int).unwrap_or(0) != 0;
+        if saved_world != world || saved_shape != shape || saved_grow != grow || saved_muscle != muscle {
             return Err("saved evolution is for a different world or body setting".into());
         }
         let sizes: Vec<usize> = match d.get("sizes") {
@@ -1319,8 +1401,9 @@ impl Evolution {
         if sizes != layer_sizes(&now, hidden) {
             return Err("saved evolution has a different brain size".into());
         }
-        let width = n_genes(&sizes) + n_shape(&now, shape);
-        let best_width = n_genes(&layer_sizes(&best_body, hidden)) + n_shape(&best_body, shape);
+        let width = n_genes(&sizes) + n_shape(&now, shape) + n_muscle(&now, muscle);
+        let best_width =
+            n_genes(&layer_sizes(&best_body, hidden)) + n_shape(&best_body, shape) + n_muscle(&best_body, muscle);
         let rows = |k: &str| -> Result<Vec<Vec<f32>>, String> {
             let (s, v) = d.get(k).and_then(Array::f32).ok_or(format!("no {k}"))?;
             if s.len() != 2 || s[1] != width {
@@ -1331,7 +1414,7 @@ impl Evolution {
         let floats =
             |k: &str| d.get(k).and_then(Array::f32).map(|(_, v)| v.iter().map(|&x| x as f64).collect::<Vec<_>>());
         let seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64);
-        let mut e = Evolution::new(body, task, 1, hidden, seed, world, shape, grow);
+        let mut e = Evolution::new(body, task, 1, hidden, seed, world, shape, (grow, muscle));
         (e.body, e.best_body, e.sizes) = (now, best_body, sizes);
         e.genomes = rows("genomes")?;
         if e.genomes.is_empty() {
@@ -1380,7 +1463,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rl_evo_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body = Body::preset("Walker").unwrap();
-        let mut e = Evolution::new(body.clone(), task("run").unwrap(), 40, &HIDDEN, 3, "earth", true, false);
+        let mut e = Evolution::new(body.clone(), task("run").unwrap(), 40, &HIDDEN, 3, "earth", true, (false, false));
         for _ in 0..4 {
             e.step();
         }
@@ -1388,9 +1471,45 @@ mod tests {
         let path = dir.join("evolution_run_body.npz");
         e.save(&path).unwrap();
         let back =
-            Evolution::load(&path, body.clone(), task("run").unwrap(), 50, &HIDDEN, "earth", true, false).unwrap();
+            Evolution::load(&path, body.clone(), task("run").unwrap(), 50, &HIDDEN, "earth", true, (false, false))
+                .unwrap();
         assert_eq!((back.generation, back.pop(), back.genomes[0].clone()), (4, 50, e.genomes[0].clone()));
-        assert!(Evolution::load(&path, body, task("run").unwrap(), 50, &HIDDEN, "moon", true, false).is_err());
+        assert!(Evolution::load(&path, body, task("run").unwrap(), 50, &HIDDEN, "moon", true, (false, false)).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn muscle_genes_decode_and_round_trip() {
+        let body = Body::preset("Hopper").unwrap();
+        let sizes = layer_sizes(&body, &HIDDEN);
+        let mut g = random_genome(&sizes, &mut Rng::new(1));
+        g.extend([0.0, 0.0, 9.0, -9.0, 0.0, 0.0, 0.0, 0.0]);
+        let tr = muscle_traits(&g, &sizes, true).unwrap();
+        assert_eq!(tr[0], [1.0, 1.0]);
+        assert!((tr[1][0] - 2.0).abs() < 1e-6 && (tr[1][1] - 0.5).abs() < 1e-6);
+        assert_eq!(offsets(&g, &sizes, true), None);
+        // a creature with stronger muscles uses its energy sooner
+        let weak = g.clone();
+        let mut strong = g;
+        let n = strong.len();
+        strong[n - 8..].fill(3.0);
+        let (mut w, brains) = make_world(&body, &task("jump").unwrap(), &[weak, strong], &sizes, 15.0, true);
+        for _ in 0..60 {
+            w.think_and_tick(&brains);
+        }
+        assert!(w.energy[1] < w.energy[0], "{:?}", w.energy);
+
+        let dir = std::env::temp_dir().join(format!("rl_muscle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = task("jump").unwrap();
+        let mut e = Evolution::new(body.clone(), t.clone(), 12, &HIDDEN, 2, "heavy", true, (false, true));
+        e.step();
+        assert_eq!(e.genomes[0].len(), n_genes(&sizes) + 12 + 8);
+        let path = dir.join("evolution_jump_heavy_body_muscle.npz");
+        e.save(&path).unwrap();
+        let back = Evolution::load(&path, body.clone(), t.clone(), 12, &HIDDEN, "heavy", true, (false, true)).unwrap();
+        assert_eq!(back.genomes[0], e.genomes[0]);
+        assert!(Evolution::load(&path, body, t, 12, &HIDDEN, "heavy", true, (false, false)).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1406,7 +1525,7 @@ mod tests {
                 let genome = random_genome(&layer_sizes(&b, &HIDDEN), &mut rng);
                 let mut genome = genome;
                 genome.resize(genome.len() + n_shape(&b, true), 0.1);
-                let out = regrow_genome(&genome, &b, &g, &HIDDEN, true, &mut rng);
+                let out = regrow_genome(&genome, &b, &g, &HIDDEN, (true, false), &mut rng);
                 assert_eq!(out.len(), n_genes(&layer_sizes(&g.body, &HIDDEN)) + n_shape(&g.body, true));
                 b = g.body;
             }
@@ -1415,8 +1534,8 @@ mod tests {
         let b = Body::preset("Walker").unwrap();
         let same = Grown { body: b.clone(), joints: (0..6).map(Some).collect(), muscles: (0..4).map(Some).collect() };
         let mut g = random_genome(&layer_sizes(&b, &[8, 8]), &mut rng);
-        g.extend([0.5; 12]);
-        assert_eq!(regrow_genome(&g, &b, &same, &[8, 8], true, &mut rng), g);
+        g.extend([0.5; 12 + 8]);
+        assert_eq!(regrow_genome(&g, &b, &same, &[8, 8], (true, true), &mut rng), g);
     }
 
     #[test]
@@ -1424,7 +1543,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rl_grow_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body = Body::preset("Walker").unwrap();
-        let mut e = Evolution::new(body.clone(), task("run").unwrap(), 30, &HIDDEN, 5, "earth", false, true);
+        let mut e = Evolution::new(body.clone(), task("run").unwrap(), 30, &HIDDEN, 5, "earth", false, (true, false));
         for _ in 0..3 * TRIAL_GENS {
             e.step();
             assert_eq!(e.pop(), 30);
@@ -1433,9 +1552,12 @@ mod tests {
         let path = dir.join("evolution_run_grow.npz");
         e.save(&path).unwrap();
         let back =
-            Evolution::load(&path, body.clone(), task("run").unwrap(), 30, &HIDDEN, "earth", false, true).unwrap();
+            Evolution::load(&path, body.clone(), task("run").unwrap(), 30, &HIDDEN, "earth", false, (true, false))
+                .unwrap();
         assert_eq!((back.body.clone(), back.best_body.clone(), back.pop()), (e.body.clone(), e.best_body.clone(), 30));
-        assert!(Evolution::load(&path, body, task("run").unwrap(), 30, &HIDDEN, "earth", false, false).is_err());
+        assert!(
+            Evolution::load(&path, body, task("run").unwrap(), 30, &HIDDEN, "earth", false, (false, false)).is_err()
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }

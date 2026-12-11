@@ -34,7 +34,7 @@ fn main() {
         }
         let key = rng.choose(&["run", "jump", "climb", "obstacles"]);
         let t = task(key).unwrap();
-        let mut e = Evolution::new(b.clone(), t.clone(), 60, &HIDDEN, n as u64, "earth", false, false);
+        let mut e = Evolution::new(b.clone(), t.clone(), 60, &HIDDEN, n as u64, "earth", false, (false, false));
         for _ in 0..40 {
             e.step();
         }
@@ -48,7 +48,7 @@ fn main() {
             g[out_at + h * m + k] = 0.0;
             off.push(g);
         }
-        let f = evaluate(&b, &t, &off, &sizes, 9.81);
+        let f = evaluate(&b, &t, &off, &sizes, 9.81, false);
         // useful = mattered more than this body's middle muscle, as the placer picks among one body's spots
         let mut sorted: Vec<f64> = f[1..].to_vec();
         sorted.sort_by(f64::total_cmp);

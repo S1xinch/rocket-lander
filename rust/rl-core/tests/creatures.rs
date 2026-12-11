@@ -37,7 +37,7 @@ fn every_tick_matches_python() {
         let (gs, gv) = get("genomes");
         let genomes: Vec<Vec<f32>> = gv.chunks_exact(gs[1]).map(|r| r.iter().map(|&x| x as f32).collect()).collect();
         let sizes = creatures::layer_sizes(&body, &HIDDEN);
-        let (mut w, brains) = make_world(&body, &t, &genomes, &sizes, world_gravity(world));
+        let (mut w, brains) = make_world(&body, &t, &genomes, &sizes, world_gravity(world), false);
         let (n, j, m) = (w.n, w.j, w.m);
         assert!(w.rest0.iter().zip(&get("rest0").1).all(|(&a, &b)| close(a, b)), "case {c}: rest lengths");
         assert!(w.p.iter().flatten().zip(&get("p").1).all(|(&a, &b)| close(a, b)), "case {c}: start positions");
@@ -115,13 +115,17 @@ fn carries_on_a_python_evolution() {
     let dir = fixtures().join("creatures");
     let body = Body::load(&dir.join("body.json")).expect("run python legacy/tools/record_parity.py first");
     let path = dir.join("evolution_jump_moon_body.npz");
-    let mut e = Evolution::load(&path, body.clone(), task("jump").unwrap(), 30, &HIDDEN, "moon", true, false).unwrap();
+    let mut e =
+        Evolution::load(&path, body.clone(), task("jump").unwrap(), 30, &HIDDEN, "moon", true, (false, false)).unwrap();
     assert_eq!((e.generation, e.history.len(), e.pop()), (2, 2, 30));
     assert!(e.best_fit.is_finite());
     e.step();
     assert_eq!(e.generation, 3);
     // a different setup refuses it, so the app starts fresh rather than mixing brains
-    assert!(Evolution::load(&path, body.clone(), task("jump").unwrap(), 30, &HIDDEN, "moon", false, false).is_err());
-    assert!(Evolution::load(&path, body, task("run").unwrap(), 30, &HIDDEN, "moon", true, false).is_err());
+    assert!(
+        Evolution::load(&path, body.clone(), task("jump").unwrap(), 30, &HIDDEN, "moon", false, (false, false))
+            .is_err()
+    );
+    assert!(Evolution::load(&path, body, task("run").unwrap(), 30, &HIDDEN, "moon", true, (false, false)).is_err());
     let _ = TICK;
 }

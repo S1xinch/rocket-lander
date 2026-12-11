@@ -55,6 +55,23 @@ window.rlStore = (() => {
   };
 })();
 </script>
+<script>
+// Keep the screen awake while the app is open. The browser drops the lock whenever the page is
+// hidden, so ask again on return and on each tap or key (some browsers want a user gesture).
+if ("wakeLock" in navigator) {
+  let held = false;
+  const awake = async () => {
+    if (held || document.visibilityState !== "visible") return;
+    held = true;
+    try { (await navigator.wakeLock.request("screen")).onrelease = () => { held = false; }; }
+    catch { held = false; } // denied (low battery, no gesture yet): the next tap tries again
+  };
+  document.addEventListener("visibilitychange", awake);
+  addEventListener("pointerup", awake, true);
+  addEventListener("keydown", awake, true);
+  awake();
+}
+</script>
 <script type="module">
 import init from "./rocket-lander.js";
 init().catch(e => {

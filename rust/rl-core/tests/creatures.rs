@@ -1,5 +1,5 @@
 //! Creature physics and brains against Python, one tick at a time from Python's own state
-//! (rust/fixtures/creatures.npz, written by tools/record_parity.py), and a Python-saved evolution carried on.
+//! (rust/fixtures/creatures.npz, written by legacy/tools/record_parity.py), and a Python-saved evolution carried on.
 
 use rl_core::creatures::{self, Body, Evolution, HIDDEN, TICK, make_world, task, world_gravity};
 use rl_core::npz;
@@ -28,7 +28,7 @@ fn close(a: f64, b: f64) -> bool {
 fn every_tick_matches_python() {
     let path = fixtures().join("creatures.npz");
     let Ok(d) = npz::read_f64(&path) else {
-        panic!("{path:?} missing: run python tools/record_parity.py first");
+        panic!("{path:?} missing: run python legacy/tools/record_parity.py first");
     };
     for (c, (name, key, world)) in CASES.iter().enumerate() {
         let get = |k: &str| &d[&format!("c{c}_{k}")];
@@ -113,7 +113,7 @@ fn every_tick_matches_python() {
 #[test]
 fn carries_on_a_python_evolution() {
     let dir = fixtures().join("creatures");
-    let body = Body::load(&dir.join("body.json")).expect("run python tools/record_parity.py first");
+    let body = Body::load(&dir.join("body.json")).expect("run python legacy/tools/record_parity.py first");
     let path = dir.join("evolution_jump_moon_body.npz");
     let mut e = Evolution::load(&path, body.clone(), task("jump").unwrap(), 30, &HIDDEN, "moon", true, false).unwrap();
     assert_eq!((e.generation, e.history.len(), e.pop()), (2, 2, 30));

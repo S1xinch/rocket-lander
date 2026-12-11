@@ -1,5 +1,5 @@
 [workspace]
-members = ["rl-core", "app"]
+members = ["rl-core", "app", "packer"]
 resolver = "3"
 
 # The web page (web/build.sh): smaller download, same speed.

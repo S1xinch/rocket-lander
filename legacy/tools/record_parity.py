@@ -2,7 +2,7 @@
 
     python tools/record_parity.py [out_dir] [--flights N]
 
-Writes into rust/fixtures/ (not committed; CI regenerates it):
+Run from anywhere: python legacy/tools/record_parity.py. Writes into rust/fixtures/ (not committed; CI regenerates it):
   flights.json + steps.bin   every step of a few hundred flights (state, sensors, action, reward)
   summary.json               how thousands more flights end (closed-loop, actions from parity_action)
   routes.json + routes.bin   route-map distance and arrow grids
@@ -379,7 +379,7 @@ def main():
         i = args.index("--flights")
         n_flights = int(args[i + 1])
         del args[i:i + 2]
-    out = args[0] if args else os.path.join(os.path.dirname(__file__), "..", "rust", "fixtures")
+    out = args[0] if args else os.path.join(os.path.dirname(__file__), "..", "..", "rust", "fixtures")
     os.makedirs(out, exist_ok=True)
     meta = {"state": STATE, "level_state": LEVEL_STATE, "setups": SETUPS, "obs_dim": sim.OBS_DIM}
     save = lambda name, data: json.dump(data, open(os.path.join(out, name), "w"))

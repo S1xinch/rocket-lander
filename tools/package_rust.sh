@@ -13,14 +13,17 @@ kind=$1
 version=$2
 rm -rf dist && mkdir -p dist/update
 if [ "$kind" = windows ]; then
+  zips=()
   exe=rust/target/release/rocket-lander.exe
   for ed in win gpu; do
     name=RocketLander; [ $ed = gpu ] && name=RocketLander-GPU
     mkdir -p "dist/folder/$name"
     cp "$exe" "dist/folder/$name/$name.exe"
     python tools/make_update_packs.py "dist/folder/$name" $ed "$name.exe" "$version" dist/update
-    (cd dist/folder && 7z a -tzip -mx=9 "../$name-windows.zip" "$name" >/dev/null)
+    (cd dist/folder && 7z a -tzip -mx=9 "../$name-windows.zip" "$name" >/dev/null) &  # both zips at once: ~12 s each
+    zips+=($!)
   done
+  for z in "${zips[@]}"; do wait "$z"; done
   cp "$exe" dist/RocketLander.exe
 else
   app=dist/RocketLander.app

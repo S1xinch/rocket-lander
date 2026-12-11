@@ -63,9 +63,6 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -74,7 +71,18 @@ jobs:
         with:
           workspaces: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Recording takes 1.5-2.5 minutes and only changes when the Python code does, so keep it between runs.
+      - id: fixtures
+        uses: actions/cache@v4
+        with:
+          path: rust/fixtures
+          key: parity-${{ hashFiles('tools/record_parity.py', 'rocketlander/**/*.py', 'legacy/**/*.py') }}
+      - if: steps.fixtures.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Record what the Python simulator does
+        if: steps.fixtures.outputs.cache-hit != 'true'
         working-directory: .
         run: |
           pip install numpy
@@ -98,6 +106,8 @@ jobs:
         include:
           - os: windows-latest
             kind: windows
+            # the runner has no GPU, so the GPU tests take over a minute on a software one; Linux runs them (lavapipe)
+            skip: --skip gpu_tests
             test-build: dist/RocketLander-windows.zip
             files: |
               dist/RocketLander.exe
@@ -123,7 +133,7 @@ jobs:
         run: cargo build --release -p rocket-lander
       - name: Unit tests on this system (file locks and swaps behave differently on Windows)
         working-directory: rust
-        run: cargo test --release -p rl-core --lib && cargo test --release -p rocket-lander
+        run: cargo test --release -p rl-core --lib -- ${{ matrix.skip }} && cargo test --release -p rocket-lander
       - name: The updater can swap the exe while the app runs
         if: runner.os == 'Windows'
         run: |

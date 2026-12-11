@@ -1,7 +1,7 @@
 #!/bin/bash
 # Package the built Rust app the way build.yml publishes it, with the same file names the Python releases used,
 # so every older install (Python or Rust) updates itself to it. Run from the repo root after
-#   cargo build --release -p rocket-lander   (in rust/)
+#   cargo build --release -p rocket-lander -p update-packs   (in rust/)
 # Windows (Git Bash): tools/package_rust.sh windows <version>
 #   dist/RocketLander-windows.zip, dist/RocketLander-GPU-windows.zip, dist/RocketLander.exe (for 0.5 one-file installs),
 #   dist/update/manifest-{win,gpu}.json and their packs. The GPU edition is the same exe under its old name, so its
@@ -18,7 +18,7 @@ if [ "$kind" = windows ]; then
     name=RocketLander; [ $ed = gpu ] && name=RocketLander-GPU
     mkdir -p "dist/folder/$name"
     cp "$exe" "dist/folder/$name/$name.exe"
-    python tools/make_update_packs.py "dist/folder/$name" $ed "$name.exe" "$version" dist/update
+    rust/target/release/update-packs "dist/folder/$name" $ed "$name.exe" "$version" dist/update
     (cd dist/folder && 7z a -tzip -mx=9 "../$name-windows.zip" "$name" >/dev/null)
   done
   cp "$exe" dist/RocketLander.exe

@@ -42,7 +42,7 @@ def run(impl, seed, steps):
             finally:
                 tr.stop_workers()
         else:
-            exe = os.path.join(ROOT, "rust", "rl-core", "target", "release", "rl-train")
+            exe = os.path.join(ROOT, "..", "rust", "target", "release", "rl-train")
             out = subprocess.run([exe, "--brain", brain, "--workers", "3", "--seed", str(seed), "--steps", str(steps)],
                                  capture_output=True, text=True, check=True).stdout
             for m in LEVEL_UP.finditer(out):

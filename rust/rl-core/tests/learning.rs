@@ -1,4 +1,4 @@
-//! PPO maths against Python, from rust/fixtures/learn.npz (written by tools/record_parity.py).
+//! PPO maths against Python, from rust/fixtures/learn.npz (written by legacy/tools/record_parity.py).
 
 use rl_core::levels::Rng;
 use rl_core::nn::{Tensor, forward};
@@ -11,7 +11,7 @@ fn fixture() -> Npz {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures"));
     let path = dir.join("learn.npz");
-    assert!(path.exists(), "no {path:?}: run `python tools/record_parity.py` from the repo root");
+    assert!(path.exists(), "no {path:?}: run `python legacy/tools/record_parity.py` from the repo root");
     npz::read(&path).unwrap()
 }
 

@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "rocket-lander"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "crc32fast",
  "eframe",

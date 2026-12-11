@@ -1,4 +1,4 @@
-//! ES's update and one SAC learning step against Python, from rust/fixtures/es_sac.npz (tools/record_parity.py).
+//! ES's update and one SAC learning step against Python, from rust/fixtures/es_sac.npz (legacy/tools/record_parity.py).
 
 use rl_core::es;
 use rl_core::levels::Rng;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 fn fixture() -> Npz {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/es_sac.npz");
-    assert!(path.exists(), "no {path:?}: run `python tools/record_parity.py` from the repo root");
+    assert!(path.exists(), "no {path:?}: run `python legacy/tools/record_parity.py` from the repo root");
     npz::read(&path).unwrap()
 }
 

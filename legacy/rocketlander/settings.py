@@ -66,4 +66,7 @@ def save(s):
 def resource(*parts):
     """Path to a bundled file, both from source and inside the PyInstaller exe."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(base, *parts)
+    path = os.path.join(base, *parts)
+    if not os.path.exists(path) and not hasattr(sys, "_MEIPASS"):  # from legacy/: fonts and icon are at the repo root
+        path = os.path.join(base, "..", *parts)
+    return path

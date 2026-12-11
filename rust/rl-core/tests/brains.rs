@@ -1,5 +1,5 @@
 //! Brain folders written by the Python app must load, upgrade and save the same way here.
-//! Fixtures come from tools/record_parity.py (record_brains).
+//! Fixtures come from legacy/tools/record_parity.py (record_brains).
 
 use rl_core::brain::check_brain;
 use rl_core::npz::{self, Array};

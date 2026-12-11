@@ -12,7 +12,7 @@ Get it from the [download page](https://s1xinch.github.io/rocket-lander/), which
 
 **Windows:** get `RocketLander-windows.zip`, unzip it anywhere and run `RocketLander.exe` inside the folder. There's nothing to install. The exe isn't code-signed, so Windows will probably say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
-**Windows GPU edition:** if you already have it, it updates itself to the same app and keeps its `RocketLander-GPU.exe` name, so your shortcuts still work. For now it trains on the CPU; GPU training is being ported next. New installs should use the normal download.
+**Windows GPU edition:** if you already have it, it updates itself to the same app and keeps its `RocketLander-GPU.exe` name, so your shortcuts still work. Every download can train on the graphics card now, so new installs should use the normal download.
 
 **Mac (M1 or newer):** get `RocketLander.dmg`, open it and drag Rocket Lander into Applications. It isn't signed with an Apple developer account, so the first time macOS will say it can't check the app. Close that, go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
 
@@ -85,17 +85,17 @@ Measuring "closer" along the route instead of in a straight line matters a lot. 
 
 Once it can land (level 2), training also teaches smooth flying with a technique called CAPS: small penalties when the controls jump from one moment to the next, or when two nearly identical situations get very different controls. It eases in so it doesn't get in the way of learning to land in the first place.
 
-Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). I wrote the PPO in plain numpy with the backprop done by hand in `rocketlander/ppo.py`. Training flies dozens of rockets per process at once as numpy arrays (`rocketlander/batch.py`), which is a lot quicker than stepping them one by one. A test checks it gives exactly the same results as the one-rocket version the app uses. Level layouts come from a pool that keeps refreshing, so the slow part (working out each layout's route map) gets reused across many attempts with different start positions. Training uses one process per CPU core (minus one), and the processes fly the next batch while the brain learns from the last one. That way the exe doesn't need PyTorch and stays around 37 MB.
+Training uses PPO with a curriculum. It has to land 70% of the time on a level before the next one unlocks (60% from level 5 on, since those are harder). The networks, backprop and PPO are written by hand in Rust (`rust/rl-core`), with no machine learning library, so the app stays a single small file. Training flies rockets on one thread per CPU core (minus one). Level layouts come from a pool that keeps refreshing, so the slow part (working out each layout's route map) gets reused across many attempts with different start positions.
 
 ### Learning methods
 
-**Settings > Learning method** (or `train.py --method`) picks how the brain learns. All three train the same brain, so you can switch on one brain and it carries on from what it knows. The change applies the next time training starts.
+**Settings > Learning method** (or `rl-train --method`) picks how the brain learns. All three train the same brain, so you can switch on one brain and it carries on from what it knows. The change applies the next time training starts.
 
 - **PPO** (the default): flies a batch, learns from it once, throws it away. Steady and well tested here.
-- **Evolution** (evolution strategies): every rocket flies a whole attempt with its own slightly nudged copy of the brain. Rockets go in pairs on the same layout, nudged in opposite directions, and the brain moves towards whichever nudges scored better. There's no critic and no backprop, just flying, so it gets better the more rockets it can fly at once: 4,096 per round on an NVIDIA GPU, 256 on the CPU. It needs a lot more flying than PPO (in a short CPU test with 256 rockets it started landing on level 1 after about a million steps, against PPO's 490,000), but each round is cheap, and on a GPU it flies 16 times as many rockets per round. One rocket in eight flies the brain itself without a nudge, and only those count towards the landing rates, attempts and level unlocks, since nudged copies fly worse than the brain does.
-- **SAC** (Soft Actor-Critic): keeps the last few hundred thousand steps in a replay memory and keeps learning from them instead of throwing them away, so it needs far fewer flights. Two critics rate actions and the lower rating is trusted, and the amount of random exploring tunes itself. On an NVIDIA GPU it flies 128 rockets at once with a million-step memory and does one learning step for every 4 steps flown (with 2,048 rockets and far fewer learning steps it barely learned anything). When its critics start fresh, they learn on their own for 5,000 steps before they're allowed to change the brain, so their first random guesses don't push an already-trained brain around. In a short test on the CPU it started landing on level 1 after about 270,000 steps, where PPO took about 490,000, though each step costs more because it learns so much from it. Its critics are saved in `sac.npz` in the brain folder.
+- **Evolution** (evolution strategies): every rocket flies a whole attempt with its own slightly nudged copy of the brain. Rockets go in pairs on the same layout, nudged in opposite directions, and the brain moves towards whichever nudges scored better. There's no critic and no backprop, just flying, so it gets better the more rockets it can fly at once (up to 256 per round). It needs far more flying than PPO: in tests it took about 5 million steps to land 70% of the time on level 1, against PPO's half a million. One rocket in eight flies the brain itself without a nudge, and only those count towards the landing rates, attempts and level unlocks, since nudged copies fly worse than the brain does.
+- **SAC** (Soft Actor-Critic): keeps the last few hundred thousand steps in a replay memory and keeps learning from them instead of throwing them away, so it needs far fewer flights. Two critics rate actions and the lower rating is trusted, and the amount of random exploring tunes itself. When its critics start fresh, they learn on their own for 5,000 steps before they're allowed to change the brain, so their first random guesses don't push an already-trained brain around. In a short test on the CPU it started landing on level 1 after about 270,000 steps, where PPO took about 490,000, though each step costs more because it learns so much from it. Its critics are saved in `sac.npz` in the brain folder.
 
-Evolution and SAC run in one process (on the GPU when there is one), and the Mac's GPU learning only applies to PPO.
+Evolution and SAC fly their rockets on one thread. Graphics card learning applies to PPO and to Evolution's nudged brains.
 
 | Level | What changes |
 |---|---|
@@ -118,66 +118,47 @@ In the Moon Mission the brain's "target" inputs point at the ring until it has f
 
 Once everything is unlocked, training jumps between all 14 levels at random, giving more flights to the levels it lands least (a level it has mastered still gets a little practice), and the Train tab shows a random level each round too, so the finished brain keeps facing every situation instead of repeating one. The Watch tab shows what's extra hard about the current flight under the landing count. **Surprises on every level** in Settings gives half the flights on levels 1 to 12 a curveball or a switch as well.
 
-## Training on an NVIDIA GPU (experimental)
+## Training on the graphics card
 
-The easiest way is the GPU edition download above. From source, with an NVIDIA card and recent drivers:
+**Settings > Learning on** picks where the learning maths runs: **Auto** (the default), **Graphics card** or **Processor**. It works on any recent graphics card (DirectX 12 or Vulkan on Windows, Metal on a Mac). On Auto, the first rounds try both and it keeps whichever is faster on your computer, for flying and learning separately, so it never makes training slower.
 
-```
-pip install -r requirements.txt "cupy-cuda12x[ctk]"
-python main.py
-```
+## Building from source
 
-Then set **Settings > Train on** to **GPU** (or run `python train.py --device gpu`). It flies 512 rockets at once in 32-step bursts, with a learning rate that adjusts itself every round depending on how much the brain just changed. More rockets or shorter bursts sounded faster but made the brain learn far less from each step, so the rockets just hovered. If CuPy or the card isn't usable it says why and trains on the CPU instead. The downloadable exe doesn't include GPU support yet.
-
-## Training on a Mac's GPU
-
-On an Apple Silicon Mac the rockets still fly on the CPU processes, but the learning maths (the part that updates the networks after every round) can run on the Mac's GPU with Apple's MLX, which comes with the Mac app. The networks, losses and settings are exactly the same as on the CPU. The first rounds try both and it keeps whichever is faster on your Mac, so it never makes training slower. The Train panel says "learning on the Mac's GPU" while it's in use. `python main.py --learn-bench` times one learning round each way.
-
-## Running from source
+You need [Rust](https://rustup.rs). Then, from the `rust` folder:
 
 ```
-pip install -r requirements.txt
-python main.py
+cargo run --release -p rocket-lander     # the app
 ```
 
 ## Training without the window
 
-`train.py` does the same training as the app's Train screen. It uses the same brain folder, so the app sees whatever you train here.
+`rl-train` does the same training as the app's Train screen. It uses the same brain folder, so the app sees whatever you train here.
 
 ```
-python train.py                 # Ctrl+C to stop, progress is saved
-python train.py --workers 6     # how many processes fly rockets
-python train.py --reset         # start over from nothing
-python train.py --method es     # learning method: ppo, es (evolution strategies) or sac
+cargo run --release --bin rl-train -- --brain mybrain --steps 2000000   # stops at that many steps and saves
+cargo run --release --bin rl-train -- --workers 6     # how many threads fly rockets
+cargo run --release --bin rl-train -- --reset         # start over from nothing
+cargo run --release --bin rl-train -- --method es     # learning method: ppo, es (evolution strategies) or sac
+cargo run --release --bin rl-train -- --device gpu    # where the learning runs: auto, gpu or cpu
 ```
 
 ## Putting out a new version
 
 1. Bump `version` in `rust/app/Cargo.toml` (say to `1.1.0`) in a pull request.
-2. Merge it. That's the go: GitHub Actions sees a version on `main` that has no release yet and builds the release with `tools/package_rust.sh`: `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip`, their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `tools/make_update_packs.py`) and the single-file `RocketLander.exe` on Windows, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS. Once every build has passed it publishes release `v1.1.0` on that commit, marked as the latest release, with notes listing the merged pull requests. Everyone's app picks it up next time it opens. Merges that don't change the version don't release anything. The same push publishes the website (download page and browser version) to GitHub Pages.
+2. Merge it. That's the go: GitHub Actions sees a version on `main` that has no release yet and builds the release with `tools/package_rust.sh`: `RocketLander-windows.zip`, `RocketLander-GPU-windows.zip`, their patch files (`manifest-win.json`, `manifest-gpu.json` and the `*-pack-*.zip` parts, made by `rust/packer`) and the single-file `RocketLander.exe` on Windows, and `RocketLander.dmg` plus `RocketLander-mac.zip` (what the Mac app updates from) on macOS. Once every build has passed it publishes release `v1.1.0` on that commit, marked as the latest release, with notes listing the merged pull requests. Everyone's app picks it up next time it opens. Merges that don't change the version don't release anything. The same push publishes the website (download page and browser version) to GitHub Pages.
 
 Publishing a release by hand (**Releases > Draft a new release**, tag `v1.1.0`, target `main`) still works too; the build then checks the tag matches the version and attaches the files. A version that already has a release is never released twice.
 
 ## Where things are
 
-The app is the Rust code in `rust/` (see `rust/README.md`): `rust/rl-core` is the simulator and the trainers, `rust/app` the desktop app, `rust/web` the website. The Python app below was the app up to 0.11; it stays as the reference the Rust code is tested against (`tools/record_parity.py`).
+```
+rust/rl-core/   the simulator, levels, route maps, creatures and the three learning methods (PPO, ES, SAC),
+                plus the graphics card learner (gpu.rs, gpu.wgsl); bin/rl-train is training without the window
+rust/app/       the desktop and browser app (egui), the Brain and Creatures tabs and the updater
+rust/web/       the website: download page, privacy and terms pages, and the browser build script
+rust/packer/    makes the patch-update files for each release
+tools/          package_rust.sh, which packages a release the way GitHub Actions publishes it
+legacy/         the old Python app (up to 0.11), kept as the reference the Rust simulator is tested against
+```
 
-```
-main.py                  starts the app
-train.py                 training from the command line
-rocketlander/sim.py      physics, sensors, route map, rewards (one rocket, used by the app)
-rocketlander/batch.py    the same rules for many rockets at once, used for training
-rocketlander/levels.py   random level generators
-rocketlander/app.py      the pygame app
-rocketlander/brainview.py the Brain tab
-rocketlander/creatures.py creature bodies, physics, tasks and the genetic algorithm
-rocketlander/evolver.py  runs evolution in the background and saves it
-rocketlander/creatureview.py the Creatures tab (editor and evolution view)
-rocketlander/updater.py  release check, patch updates and swapping in the new version
-rocketlander/ppo.py      PPO in numpy (networks, backprop, Adam)
-rocketlander/es.py       evolution strategies (mirrored nudges, rank-based scores)
-rocketlander/sac.py      SAC (replay memory, twin critics, self-tuning exploring)
-rocketlander/trainer.py  worker processes, curriculum, saving
-rocketlander/policy.py   runs a saved brain
-rocketlander/backend.py  CPU (numpy) or NVIDIA GPU (CuPy)
-```
+The tests compare the Rust simulator, learning maths and creatures against the old Python code, step by step. CI records what Python does with `python legacy/tools/record_parity.py` (needs numpy), then the Rust tests check they match. See `rust/README.md` for the details.

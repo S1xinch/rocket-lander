@@ -1,8 +1,7 @@
 # Rust port
 
 How Rocket Lander moved from Python to Rust, milestone by milestone. The Rust app has shipped since 1.0. The old
-Python app now lives in `legacy/` as the reference this code is tested against. Plan:
-https://claude.ai/artifact/73U39eMuSJ2XVES6MeRUMn
+Python app now lives in `legacy/` as the reference this code is tested against.
 
 ## Milestone 1: headless simulator (`rl-core`)
 
